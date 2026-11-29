@@ -2,7 +2,15 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#1a9e9e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Scheduler">
+<link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+<link rel="icon" type="image/png" href="/static/icon-192.png">
 <title>Staff Scheduler — Login</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
@@ -12,9 +20,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
 .card{background:#fff;border-radius:20px;padding:40px 36px;width:100%;max-width:420px;
       box-shadow:0 20px 60px rgba(0,0,0,.25)}
 .logo{text-align:center;margin-bottom:28px}
-.logo-icon{width:72px;height:72px;background:linear-gradient(135deg,#1a9e9e,#4A6FA5);
-           border-radius:18px;display:inline-flex;align-items:center;justify-content:center;
-           font-size:36px;margin-bottom:12px}
+.logo-icon{width:72px;height:72px;border-radius:18px;display:inline-block;margin-bottom:12px;
+           background:url(/static/icon-192.png) center/cover}
 .logo h1{font-size:22px;font-weight:700;color:#1a9e9e;margin-bottom:4px}
 .logo p{font-size:12px;color:#718096}
 .err{background:#fed7d7;color:#c53030;padding:10px 14px;border-radius:9px;
@@ -35,13 +42,21 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
 <body>
 <div class="card">
   <div class="logo">
-    <div class="logo-icon">📅</div>
+    <div class="logo-icon"></div>
     <h1>Staff Scheduler</h1>
     <p>Shift Management System</p>
   </div>
   {% if error %}
   <div class="err">⚠️ {{ error }}</div>
   {% endif %}
+  {% if setup %}
+  <div class="err" style="background:#e0f7f7;color:#147a7a">🔐 First login: choose an admin password (min 6 characters).</div>
+  <form method="POST" action="/setup">
+    <div class="fg"><label>NEW PASSWORD</label><input type="password" name="password" autocomplete="new-password" autofocus></div>
+    <div class="fg"><label>CONFIRM PASSWORD</label><input type="password" name="confirm" autocomplete="new-password"></div>
+    <button type="submit" class="btn">Save &amp; continue →</button>
+  </form>
+  {% else %}
   <form method="POST">
     <div class="fg">
       <label>USERNAME</label>
@@ -53,10 +68,23 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
     </div>
     <button type="submit" class="btn">Sign In →</button>
   </form>
-  <div class="hint">
-    <b>Admin:</b> username <code>admin</code>, leave password empty.<br>
-    <b>Employees:</b> use the password set by your admin.
-  </div>
+  {% endif %}
+  <div class="hint" id="installHint" style="display:none"></div>
 </div>
+<script>
+(function(){
+  var ua = navigator.userAgent, standalone = window.navigator.standalone || matchMedia('(display-mode: standalone)').matches;
+  if (standalone) return;
+  var h = document.getElementById('installHint');
+  if (/iPhone|iPad|iPod/.test(ua)) {
+    h.innerHTML = '📲 <b>Install on iPhone:</b> open this page in <b>Safari</b> → tap <b>Share</b> (□↑) → <b>Add to Home Screen</b>.<br><span dir="rtl">📲 للتثبيت على الآيفون: افتح الصفحة بـ Safari ← زر المشاركة ← إضافة إلى الشاشة الرئيسية</span>';
+    h.style.display = 'block';
+  } else if (/Android/.test(ua)) {
+    h.innerHTML = '📲 <b>Install on Android:</b> Chrome menu ⋮ → <b>Install app</b> / <b>Add to Home screen</b>.<br><span dir="rtl">📲 للتثبيت على أندرويد: قائمة كروم ⋮ ← تثبيت التطبيق</span>';
+    h.style.display = 'block';
+  }
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(function(){});
+})();
+</script>
 </body>
 </html>

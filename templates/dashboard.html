@@ -2,12 +2,15 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#1a9e9e">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="Staff Scheduler">
+<meta name="mobile-web-app-capable" content="yes">
 <link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+<link rel="icon" type="image/png" href="/static/icon-192.png">
 <title>Staff Scheduler</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
@@ -171,6 +174,49 @@ main{margin-left:240px;padding:24px;min-height:100vh}
   .mob-header{display:flex}
   .g2{grid-template-columns:1fr}
 }
+/* ── v2: coverage, rules, dark mode, print ── */
+.hm{border-collapse:collapse;font-size:10px}
+.hm th,.hm td{border:1px solid var(--br);text-align:center;padding:0;min-width:24px;height:22px}
+.hm th{background:#f7fafc;font-weight:600;padding:3px 2px}
+.hm td.dl{position:sticky;left:0;background:#fff;padding:2px 8px;white-space:nowrap;text-align:left;font-weight:600;z-index:1;cursor:pointer}
+.hm td.h{font-weight:700;color:#1a202c}
+.covrow td{font-weight:700;font-size:10px;cursor:default}
+.covrow td.emp-cell{font-size:11px}
+.cov-ok{background:#c6f6d5!important;color:#276749!important}
+.cov-low{background:#fed7d7!important;color:#9b2c2c!important}
+.cov-hi{background:#bee3f8!important;color:#2a4365!important}
+.vio{box-shadow:inset 0 0 0 2px #e53e3e}
+.sch td.ksel{box-shadow:inset 0 0 0 3px var(--bl)!important}
+.alert{padding:9px 12px;border-radius:9px;font-size:12px;margin-bottom:6px;line-height:1.5}
+.al-r{background:#fed7d7;color:#9b2c2c}.al-y{background:#fefcbf;color:#744210}.al-g{background:#c6f6d5;color:#276749}.al-b{background:#e0f2fe;color:#075985}
+.cand{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 10px;border:1px solid var(--br);border-radius:9px;margin-bottom:6px}
+.cand.bad{opacity:.65}
+.kbhint{font-size:11px;color:var(--mu);background:#f7fafc;padding:8px 10px;border-radius:8px;margin-bottom:10px;display:none;line-height:1.9}
+.kbhint kbd{background:#fff;border:1px solid var(--br);border-radius:4px;padding:0 5px;font-family:monospace;color:var(--tx)}
+.excl-tag{font-size:9px;background:#edf2f7;color:#718096;border-radius:4px;padding:0 4px;margin-left:4px}
+.legend-scale{display:flex;gap:4px;align-items:center;font-size:11px;color:var(--mu);margin:8px 0}
+.legend-scale span{display:inline-block;width:18px;height:12px;border-radius:3px}
+.toolbar{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+body.dark{--bg:#0f1720;--tx:#e2e8f0;--mu:#94a3b8;--br:#2d3a4a;--tl:#123b3b}
+body.dark .card,body.dark .sc,body.dark .modal,body.dark .mob-header,body.dark .tab:not(.on),body.dark .cd:not(.empty),
+body.dark .fg input,body.dark .fg select,body.dark .fg textarea,body.dark .sch .emp-cell,body.dark .hm td.dl{background:#17212d;color:var(--tx)}
+body.dark .et th,body.dark .sch th,body.dark .hm th,body.dark .rc,body.dark .ch,body.dark .kbhint{background:#1e2a38;color:var(--tx)}
+body.dark .et tr:hover td{background:#1e2a38}
+body.dark .sch td.tc,body.dark .cd.today{background:#123b3b}
+body.dark .sb{background:linear-gradient(180deg,#0f4c4c,#0b3434)}
+body.dark .bgr{color:var(--mu)}
+@media(max-width:768px){.mob-header{padding-top:calc(12px + env(safe-area-inset-top))}}
+@media print{
+  .sb,.mob-header,.ov,.btn,.tabs,.toast,.no-print,.kbhint{display:none!important}
+  main{margin:0!important;padding:0!important}
+  .card{box-shadow:none!important;padding:0!important}
+  body{background:#fff!important;color:#000!important}
+  .view{display:none!important}.view.on{display:block!important}
+  .sch-wrap{overflow:visible!important}.sch{font-size:7px;min-width:0!important}
+  .sch td{min-width:0!important;padding:1px!important}
+  .sch .emp-cell{position:static!important;min-width:0!important}
+  @page{size:landscape;margin:7mm}
+}
 </style>
 </head>
 <body>
@@ -197,6 +243,7 @@ main{margin-left:240px;padding:24px;min-height:100vh}
         <div class="ur2">{{ user.role|capitalize }}</div>
       </div>
     </div>
+    <button class="blg" id="themeBtn" onclick="toggleTheme()" style="margin-bottom:6px">🌙 Dark mode</button>
     <button class="blg" onclick="location.href='/logout'">⬅ Sign Out</button>
   </div>
 </div>
@@ -208,7 +255,13 @@ main{margin-left:240px;padding:24px;min-height:100vh}
   {% if user.role == 'admin' %}
   <!-- ═══════════ ADMIN DASHBOARD ═══════════ -->
   <div class="view" id="v-dashboard">
+    <div id="secBox"></div>
     <div class="sg" id="statsGrid"></div>
+    <div class="card">
+      <div class="ct"><div class="ct-l">🗺️ Today's coverage</div>
+        <button class="btn bgr bsm" onclick="navTo('coverage')">Open Coverage</button></div>
+      <div id="todayBox"><div style="color:var(--mu);font-size:12px">Loading…</div></div>
+    </div>
     <div class="card">
       <div class="ct"><div class="ct-l">🔔 Pending Requests</div>
         <button class="btn bgr bsm" onclick="navTo('requests')">View All</button></div>
@@ -247,11 +300,84 @@ main{margin-left:240px;padding:24px;min-height:100vh}
           <button class="btn bdan bsm" onclick="clearMonthSchedule()" style="margin-left:8px">🗑️ Clear Month</button>
         </div>
       </div>
+      <div class="toolbar no-print" style="margin:-4px 0 10px">
+        <button class="btn bgr bsm" id="kbBtn" onclick="toggleKB()">⌨️ Keyboard mode</button>
+        <button class="btn bgr bsm" onclick="openCopyMonth()">📋 Fill from last month</button>
+        <button class="btn bgr bsm" onclick="window.print()">🖨️ Print / PDF</button>
+      </div>
+      <div class="kbhint" id="kbHint">Click a cell, then type:
+        <kbd>D</kbd> Day · <kbd>N</kbd> Night · <kbd>1</kbd> Day Senior · <kbd>2</kbd> Night Senior · <kbd>3</kbd> Day Trainee · <kbd>4</kbd> Night Trainee ·
+        <kbd>O</kbd> Day off · <kbd>B</kbd> Sick · <kbd>V</kbd> Vacation · <kbd>U</kbd> Unpaid · <kbd>Del</kbd> Clear ·
+        <kbd>←↑→↓</kbd> Move · <kbd>Enter</kbd> Full editor</div>
+      <div id="schVio" class="no-print"></div>
       <div id="gsImportStatus" style="display:none;margin:10px 0;padding:10px;border-radius:8px;font-size:13px"></div>
       <div class="leg" id="schLeg"></div>
       <div class="sch-wrap"><table class="sch">
         <thead id="schHead"></thead>
         <tbody id="schBody"></tbody>
+      </table></div>
+    </div>
+  </div>
+
+  <!-- ═══════════ COVERAGE (v2) ═══════════ -->
+  <div class="view" id="v-coverage">
+    <div class="card">
+      <div class="ct">
+        <div class="ct-l">🗺️ Coverage</div>
+        <div class="toolbar">
+          <select id="covOffice" class="btn bgr bsm" onchange="loadCoverage()" style="padding:5px 8px"></select>
+          <button class="btn bgr bsm" onclick="changeMonth(-1)">◀</button>
+          <span id="covMonthLabel" style="font-weight:600;font-size:13px;min-width:120px;text-align:center"></span>
+          <button class="btn bgr bsm" onclick="changeMonth(1)">▶</button>
+          <button class="btn bgr bsm" onclick="window.print()">🖨️ Print</button>
+        </div>
+      </div>
+      <div class="sg" id="covStats" style="margin-bottom:10px"></div>
+      <div id="covExcluded" style="font-size:11px;color:var(--mu);margin-bottom:10px"></div>
+      <div class="ct" style="font-size:13px;margin-bottom:6px"><div class="ct-l">⏰ Hour-by-hour (people on shift)</div></div>
+      <div class="legend-scale" id="covScale"></div>
+      <div class="sch-wrap"><table class="hm" id="covHeat"></table></div>
+    </div>
+    <div class="card">
+      <div class="ct"><div class="ct-l">⚠️ Gaps &amp; rule problems</div><span id="covProbCount" style="font-size:12px;color:var(--mu)"></span></div>
+      <div id="covProblems"></div>
+    </div>
+    <div class="card no-print">
+      <div class="ct"><div class="ct-l">⚙️ Coverage rules</div></div>
+      <div class="g2">
+        <div class="fg"><label>Minimum on Day shift (09–21)</label><input type="number" id="cvMinD" min="0"></div>
+        <div class="fg"><label>Minimum on Night shift (21–09)</label><input type="number" id="cvMinN" min="0"></div>
+      </div>
+      <div class="g2">
+        <div class="fg"><label>Max working days in a row</label><input type="number" id="cvConsec" min="1"></div>
+        <div class="fg"><label>Max hours per month (0 = off)</label><input type="number" id="cvHours" min="0"></div>
+      </div>
+      <div class="g2">
+        <div class="fg"><label>Rotation length for "copy month" (2/2 = 4)</label><input type="number" id="cvCycle" min="2" max="28"></div>
+        <div class="fg"><label>Count trainees (DS / NS)</label><select id="cvTrainees"><option value="true">Yes</option><option value="false">No</option></select></div>
+      </div>
+      <button class="btn bp" onclick="saveCovSettings()">💾 Save rules</button>
+    </div>
+  </div>
+
+  <!-- ═══════════ CHANGE LOG (v2) ═══════════ -->
+  <div class="view" id="v-changes">
+    <div class="card">
+      <div class="ct">
+        <div class="ct-l">📜 Change Log</div>
+        <div class="toolbar">
+          <select id="chUser" class="btn bgr bsm" onchange="loadChanges()" style="padding:5px 8px"><option value="">All employees</option></select>
+          <select id="chSource" class="btn bgr bsm" onchange="loadChanges()" style="padding:5px 8px">
+            <option value="">All sources</option><option value="edit">Manual edit</option><option value="self">Employee self-edit</option>
+            <option value="swap">Swap</option><option value="draft">Proposal</option><option value="leave">Leave</option>
+            <option value="absence">Absence</option><option value="cover">Cover</option><option value="copy">Copy month</option>
+            <option value="import">Import</option><option value="clear">Clear month</option>
+          </select>
+        </div>
+      </div>
+      <div class="tw"><table class="et">
+        <thead><tr><th>When (UTC)</th><th>By</th><th>Employee</th><th>Date</th><th>Change</th><th>Source</th><th>Note</th></tr></thead>
+        <tbody id="chBody"></tbody>
       </table></div>
     </div>
   </div>
@@ -369,7 +495,10 @@ main{margin-left:240px;padding:24px;min-height:100vh}
     <div class="card">
       <div class="ct">
         <div class="ct-l">📊 Live Schedule</div>
-        <button class="btn bp" onclick="loadGSheet()" style="padding:6px 14px;font-size:13px">🔄 Refresh</button>
+        <div style="display:flex;gap:8px">
+          <button class="btn bsuc" onclick="downloadGSheet()" style="padding:6px 14px;font-size:13px">📥 Download Excel</button>
+          <button class="btn bp" onclick="loadGSheet()" style="padding:6px 14px;font-size:13px">🔄 Refresh</button>
+        </div>
       </div>
       <p style="font-size:13px;color:var(--mu);margin-bottom:10px">This view mirrors your Google Sheet in real time. Any change made on the sheet appears here after refresh.</p>
       <div id="gsheetStatus" style="font-size:13px;color:var(--mu);margin-bottom:10px"></div>
@@ -391,8 +520,8 @@ main{margin-left:240px;padding:24px;min-height:100vh}
       <div class="ct"><div class="ct-l">🔑 Change Password</div></div>
       <div id="pwErr" class="err-msg"></div>
       <div id="pwOk" class="ok-msg"></div>
-      <div class="fg"><label>Current Password</label><input type="password" id="pwOld" placeholder="Leave empty if no password"></div>
-      <div class="fg"><label>New Password</label><input type="password" id="pwNew" placeholder="Min 4 characters"></div>
+      <div class="fg"><label>Current Password</label><input type="password" id="pwOld" placeholder="Your current password"></div>
+      <div class="fg"><label>New Password</label><input type="password" id="pwNew" placeholder="Min 6 characters"></div>
       <div class="fg"><label>Confirm Password</label><input type="password" id="pwCon" placeholder="Repeat new password"></div>
       <button class="btn bp" onclick="changePassword()">💾 Update Password</button>
     </div>
@@ -404,7 +533,9 @@ main{margin-left:240px;padding:24px;min-height:100vh}
     <div class="card">
       <div class="ct">
         <div class="ct-l">📅 My Schedule</div>
-        <div style="display:flex;gap:6px;align-items:center">
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+          <button class="btn bp bsm" onclick="openMyCalendar(false)">📆 Add to phone calendar</button>
+          <button class="btn bgr bsm" onclick="window.print()">🖨️</button>
           <button class="btn bgr bsm" onclick="changeMonth(-1)">◀</button>
           <span id="empMonthLabel" style="font-weight:600;font-size:13px;min-width:120px;text-align:center"></span>
           <button class="btn bgr bsm" onclick="changeMonth(1)">▶</button>
@@ -422,6 +553,7 @@ main{margin-left:240px;padding:24px;min-height:100vh}
       <div class="ct">
         <div class="ct-l">👥 Team Schedule</div>
         <div style="display:flex;gap:6px;align-items:center">
+          <button class="btn bgr bsm" onclick="window.print()">🖨️</button>
           <button class="btn bgr bsm" onclick="changeMonth(-1)">◀</button>
           <span id="teamMonthLabel" style="font-weight:600;font-size:13px;min-width:120px;text-align:center"></span>
           <button class="btn bgr bsm" onclick="changeMonth(1)">▶</button>
@@ -546,7 +678,7 @@ main{margin-left:240px;padding:24px;min-height:100vh}
       <div class="fg"><label>Username *</label><input id="addUsername" placeholder="login username"></div>
     </div>
     <div class="g2">
-      <div class="fg"><label>Password *</label><input type="password" id="addPass" placeholder="min 4 chars"></div>
+      <div class="fg"><label>Password *</label><input type="password" id="addPass" placeholder="min 6 chars"></div>
       <div class="fg"><label>Email</label><input id="addEmail" placeholder="email@example.com"></div>
     </div>
     <div class="g2">
@@ -605,7 +737,7 @@ main{margin-left:240px;padding:24px;min-height:100vh}
     <div class="mn"><h2>🔑 Set Password</h2><button onclick="closeModal('mSetPw')">✕</button></div>
     <input type="hidden" id="setPwUid">
     <div id="setPwErr" class="err-msg"></div>
-    <div class="fg"><label>New Password</label><input type="password" id="setPwVal" placeholder="min 4 characters"></div>
+    <div class="fg"><label>New Password</label><input type="password" id="setPwVal" placeholder="min 6 characters"></div>
     <div class="fg"><label>Confirm</label><input type="password" id="setPwCon" placeholder="confirm password"></div>
     <button class="btn bp" style="width:100%" onclick="setPassword()">💾 Set Password</button>
   </div>
@@ -622,6 +754,13 @@ main{margin-left:240px;padding:24px;min-height:100vh}
       <input type="number" id="shiftHours" step="0.5" min="0" max="24" placeholder="e.g. 8">
     </div>
     <button class="btn bp" style="width:100%;margin-top:8px" onclick="saveShift()">💾 Save</button>
+    <div style="border-top:1px solid var(--br);margin-top:14px;padding-top:12px">
+      <label style="font-size:11px;font-weight:600;color:var(--mu);text-transform:uppercase">Absent today?</label>
+      <div style="display:flex;gap:8px;margin-top:6px">
+        <select id="absCode" class="btn bgr bsm" style="padding:6px"><option value="BL">🤒 Sick (б/л)</option><option value="OS">🏠 Unpaid (о/с)</option><option value="OO">✈️ Vacation (о/о)</option><option value="DOF">😴 Day off</option></select>
+        <button class="btn bdan bsm" style="flex:1" onclick="markAbsent()">🚑 Mark absent &amp; find cover</button>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -653,6 +792,44 @@ main{margin-left:240px;padding:24px;min-height:100vh}
   </div>
 </div>
 
+<!-- COVER (v2) -->
+<div class="modal-bg" id="mCover" onclick="if(event.target===this)closeModal('mCover')">
+  <div class="modal" style="max-width:460px">
+    <div class="mn"><h2>🚑 Find cover</h2><button onclick="closeModal('mCover')">✕</button></div>
+    <div id="coverHead" style="font-size:12px;color:var(--mu);margin-bottom:10px"></div>
+    <div id="coverList"></div>
+  </div>
+</div>
+<!-- COPY MONTH (v2) -->
+<div class="modal-bg" id="mCopy" onclick="if(event.target===this)closeModal('mCopy')">
+  <div class="modal" style="max-width:420px">
+    <div class="mn"><h2>📋 Fill from last month</h2><button onclick="closeModal('mCopy')">✕</button></div>
+    <p id="copyLabel" style="font-size:12px;color:var(--mu);margin-bottom:12px"></p>
+    <div class="fg"><label>Method</label>
+      <select id="copyMode">
+        <option value="rotation">Continue each person's rotation (recommended)</option>
+        <option value="dates">Same dates (day 1 → day 1)</option>
+      </select></div>
+    <div class="fg"><label>Rotation length (days)</label><input type="number" id="copyCycle" min="2" max="28" value="4"></div>
+    <label style="display:flex;gap:8px;align-items:center;font-size:12px;margin-bottom:12px">
+      <input type="checkbox" id="copyOver"> Overwrite cells that already have a shift</label>
+    <p style="font-size:11px;color:var(--mu);margin-bottom:12px">Leaves (б/л, о/о, о/с) are not copied. Everything is written to the Change Log.</p>
+    <button class="btn bp" style="width:100%" onclick="doCopyMonth()">📋 Fill month</button>
+  </div>
+</div>
+<!-- PHONE CALENDAR (v2) -->
+<div class="modal-bg" id="mCal" onclick="if(event.target===this)closeModal('mCal')">
+  <div class="modal" style="max-width:440px">
+    <div class="mn"><h2>📆 My shifts in my phone calendar</h2><button onclick="closeModal('mCal')">✕</button></div>
+    <p style="font-size:12px;color:var(--mu);margin-bottom:10px">Your shifts appear in your phone's Calendar app and update automatically.</p>
+    <a id="calWebcal" class="btn bp" style="width:100%;justify-content:center;text-decoration:none;margin-bottom:10px">🍎 Add to iPhone Calendar</a>
+    <div class="fg"><label>Calendar link (for Google Calendar → Add by URL)</label><input id="calUrl" readonly onclick="this.select()"></div>
+    <div style="display:flex;gap:8px">
+      <button class="btn bgr bsm" onclick="copyCalUrl()">📋 Copy link</button>
+      <button class="btn bgr bsm" onclick="openMyCalendar(true)">🔄 New link (old one stops working)</button>
+    </div>
+  </div>
+</div>
 <div class="toast" id="toast"></div>
 
 <script>
@@ -682,6 +859,8 @@ var ADMIN_NAV = [
   {id:'dashboard',  ico:'🏠', lbl:'Dashboard'},
   {id:'employees',  ico:'👥', lbl:'Employees'},
   {id:'schedule',   ico:'📅', lbl:'Schedule'},
+  {id:'coverage',   ico:'🗺️', lbl:'Coverage'},
+  {id:'changes',    ico:'📜', lbl:'Change Log'},
   {id:'gsheet',     ico:'📊', lbl:'Live Schedule'},
   {id:'requests',   ico:'📋', lbl:'Requests', badge:'pending'},
   {id:'settings',   ico:'⚙️', lbl:'Settings'},
@@ -703,6 +882,8 @@ var PAGE_INFO = {
   'dashboard':     ['Dashboard',        'Team overview and pending requests'],
   'employees':     ['Employees',        'Add, edit and manage staff'],
   'schedule':      ['Schedule Editor',  'Click any cell to change a shift'],
+  'coverage':      ['Coverage',         'Who is on shift, hour by hour — gaps and rule problems'],
+  'changes':       ['Change Log',       'Every schedule change: who, when, what'],
   'gsheet':        ['Live Schedule',    'Live view from your Google Sheet'],
   'requests':      ['All Requests',     'Review and manage all requests'],
   'settings':      ['Settings',         'Email and shift configuration'],
@@ -754,6 +935,8 @@ function navTo(id){
     case 'dashboard':    loadDashboard();   break;
     case 'employees':    loadEmployees();   break;
     case 'schedule':     loadSchedule();    break;
+    case 'coverage':     loadCoverage();    break;
+    case 'changes':      loadChanges();     break;
     case 'gsheet':       loadGSheet();      break;
     case 'requests':     loadRequests();    break;
     case 'settings':     loadSettings();    break;
@@ -878,6 +1061,7 @@ function loadDashboard(){
       buildNav(reqs.length, unreadCount);
     });
   });
+  loadDashExtras();
 }
 function stat(ico,bg,val,lbl){
   return '<div class="sc"><div class="si" style="background:'+bg+'">'+ico+'</div>'
@@ -1006,7 +1190,7 @@ function addEmployee(){
   if(!document.getElementById('addName').value || !document.getElementById('addUsername').value){
     e.textContent='Name and username are required'; e.style.display='block'; return;
   }
-  if(!pw || pw.length < 4){ e.textContent='Password must be at least 4 characters'; e.style.display='block'; return; }
+  if(!pw || pw.length < 6){ e.textContent='Password must be at least 6 characters'; e.style.display='block'; return; }
   api('POST','/api/users',{
     name:       document.getElementById('addName').value,
     username:   document.getElementById('addUsername').value,
@@ -1041,7 +1225,7 @@ function setPassword(){
   var pw  = document.getElementById('setPwVal').value;
   var con = document.getElementById('setPwCon').value;
   e.style.display='none';
-  if(pw.length < 4){ e.textContent='Min 4 characters'; e.style.display='block'; return; }
+  if(pw.length < 6){ e.textContent='Min 6 characters'; e.style.display='block'; return; }
   if(pw !== con){ e.textContent='Passwords do not match'; e.style.display='block'; return; }
   api('POST','/api/users/'+document.getElementById('setPwUid').value+'/password',{password:pw})
     .then(function(r){
@@ -1102,12 +1286,14 @@ function loadSchedule(){
         // accumulate hours
         if(DAY_SHIFTS.indexOf(code) >= 0)   totalH += dayH;
         else if(NIGHT_SHIFTS.indexOf(code) >= 0) totalH += nightH;
-        b += '<td class="ce'+(isTod?' tc':'')+'" onclick="openShiftEdit('+u.id+','+i+')">'+cellContent+'</td>';
+        b += '<td class="ce'+(isTod?' tc':'')+'" id="c-'+u.id+'-'+i+'" onclick="cellClick('+u.id+','+i+')">'+cellContent+'</td>';
       }
       b += '<td style="font-weight:700;font-size:12px;background:#f0fff4;color:#276749;white-space:nowrap;text-align:center">'+totalH+'h</td>';
       b += '</tr>';
     });
     document.getElementById('schBody').innerHTML = b;
+    if(KB_SEL) kbSelect(KB_SEL);
+    decorateSchedule();
   });
 }
 function openShiftEdit(uid, day){
@@ -1141,6 +1327,8 @@ function selShift(code){
 function saveShift(){
   if(!shiftEdit || !shiftSelCode) return;
   var hrs = document.getElementById('shiftHours').value;
+  var se = shiftEdit, code = shiftSelCode;
+  checkThen([{user_id:se.user_id, year:se.year, month:se.month, day:se.day, shift_code:code==='BLANK'?'':code}], function(){
   api('POST','/api/schedule',{
     user_id:shiftEdit.user_id, year:shiftEdit.year, month:shiftEdit.month,
     day:shiftEdit.day, shift_code:shiftSelCode,
@@ -1148,6 +1336,7 @@ function saveShift(){
   }).then(function(r){
     if(r.ok){ closeModal('mShift'); loadSchedule(); toast('Shift updated!','ok'); }
     else toast(r.error||'Error','err');
+  });
   });
 }
 function clearMonthSchedule(){
@@ -1190,8 +1379,17 @@ function openAction(rid){
     document.getElementById('actionTitle').textContent = 'Review — '+r.user_name;
     document.getElementById('actionNote').value = '';
     var info = reqCard(r, false);
-    document.getElementById('actionDetail').innerHTML = info;
+    document.getElementById('actionDetail').innerHTML = info + '<div id="actionCheck" style="margin-top:8px;font-size:12px;color:var(--mu)">Checking rules &amp; coverage…</div>';
     openModal('mAction');
+    api('GET','/api/requests/'+rid+'/check').then(function(c){
+      var el = document.getElementById('actionCheck'); if(!el) return;
+      var h = '';
+      (c.violations||[]).forEach(function(v){ h += '<div class="alert al-y">⚖️ '+escHtml(v.msg)+'</div>'; });
+      (c.coverage||[]).forEach(function(x){
+        h += '<div class="alert '+(x.short?'al-r':'al-b')+'">'+(x.shift==='D'?'☀️ Day':'🌙 Night')+' '+fmtDate(x.date)
+          +': '+x.before+' → '+x.after+' on shift (min '+x.min+')'+(x.short?' — <b>below minimum</b>':'')+'</div>'; });
+      el.innerHTML = h || '<div class="alert al-g">✅ No rule problems and coverage stays above minimum.</div>';
+    });
   });
 }
 function doAction(action){
@@ -1746,7 +1944,7 @@ function changePassword(){
   var nw  = document.getElementById('pwNew').value;
   var con = document.getElementById('pwCon').value;
   e.style.display=ok.style.display='none';
-  if(!nw || nw.length<4){ e.textContent='Password must be at least 4 characters'; e.style.display='block'; return; }
+  if(!nw || nw.length<6){ e.textContent='Password must be at least 6 characters'; e.style.display='block'; return; }
   if(nw !== con){ e.textContent='Passwords do not match'; e.style.display='block'; return; }
   api('POST','/api/me/password',{old:old,new:nw}).then(function(r){
     if(r.ok){
@@ -1772,6 +1970,343 @@ function pollUpdates(){
   }
 }
 
+
+// ─────────────────────────────────────────────
+// v2 — COVERAGE · RULES · CHANGE LOG · ABSENCE · KEYBOARD · DARK MODE
+// ─────────────────────────────────────────────
+var COV = null;
+var KB_MODE = false, KB_SEL = null;
+var KB_KEYS = {d:'D', n:'N', '1':'DSS', '2':'NSS', '3':'DS', '4':'NS', o:'DOF', b:'BL', v:'OO', u:'OS'};
+
+function lsGet(k){ try{ return localStorage.getItem(k); }catch(e){ return null; } }
+function lsSet(k,v){ try{ localStorage.setItem(k,v); }catch(e){} }
+function applyTheme(){
+  var dark = lsGet('sched_theme') === 'dark';
+  document.body.classList.toggle('dark', dark);
+  var b = document.getElementById('themeBtn');
+  if(b) b.textContent = dark ? '☀️ Light mode' : '🌙 Dark mode';
+  var m = document.querySelector('meta[name=theme-color]');
+  if(m) m.setAttribute('content', dark ? '#0f4c4c' : '#1a9e9e');
+}
+function toggleTheme(){
+  lsSet('sched_theme', document.body.classList.contains('dark') ? 'light' : 'dark');
+  applyTheme();
+}
+
+function covColor(n, min){
+  if(n < min) return n === 0 ? '#feb2b2' : '#fed7d7';
+  if(n === min) return '#fefcbf';
+  if(n <= min + 2) return '#c6f6d5';
+  return '#9ae6b4';
+}
+
+function loadCoverage(){
+  document.getElementById('covMonthLabel').textContent = monthName(CY, CM);
+  var sel = document.getElementById('covOffice');
+  var off = sel.value || '';
+  api('GET','/api/coverage/'+CY+'/'+CM+(off?'?office='+encodeURIComponent(off):'')).then(function(d){
+    COV = d;
+    var s = d.settings;
+    // office filter
+    var h = '<option value="">🏢 All offices</option>';
+    d.offices.forEach(function(o){ h += '<option'+(o===off?' selected':'')+'>'+escHtml(o)+'</option>'; });
+    sel.innerHTML = h;
+    // settings form
+    document.getElementById('cvMinD').value = s.min_day;
+    document.getElementById('cvMinN').value = s.min_night;
+    document.getElementById('cvConsec').value = s.max_consec;
+    document.getElementById('cvHours').value = s.max_hours;
+    document.getElementById('cvCycle').value = s.cycle_len;
+    document.getElementById('cvTrainees').value = s.count_trainees ? 'true' : 'false';
+    // stats
+    var shortD = d.days.filter(function(x){return x.D_short>0;}).length;
+    var shortN = d.days.filter(function(x){return x.N_short>0;}).length;
+    var avgD = d.days.length ? (d.days.reduce(function(a,x){return a+x.D;},0)/d.days.length).toFixed(1) : 0;
+    var avgN = d.days.length ? (d.days.reduce(function(a,x){return a+x.N;},0)/d.days.length).toFixed(1) : 0;
+    document.getElementById('covStats').innerHTML =
+      stat('👥','#e0f7f7',d.headcount,'Counted staff') +
+      stat('☀️','#fefcbf',avgD,'Avg on Day (min '+s.min_day+')') +
+      stat('🌙','#e9d8fd',avgN,'Avg on Night (min '+s.min_night+')') +
+      stat('🔴','#fed7d7',shortD+shortN,'Short shifts') +
+      stat('⚖️','#fed7d7',d.violations.length,'Rule problems');
+    document.getElementById('covExcluded').innerHTML = d.excluded.length
+      ? '🚫 Not counted: '+d.excluded.map(escHtml).join(', ')
+      : '';
+    // scale
+    document.getElementById('covScale').innerHTML = 'Fewer <span style="background:#feb2b2"></span><span style="background:#fed7d7"></span>'
+      + '<span style="background:#fefcbf"></span><span style="background:#c6f6d5"></span><span style="background:#9ae6b4"></span> More'
+      + ' &nbsp;·&nbsp; red = below minimum, yellow = exactly minimum';
+    // heatmap: rows = days, cols = hours
+    var t = '<tr><th>Day</th>';
+    for(var hh=0; hh<24; hh++) t += '<th>'+(hh<10?'0':'')+hh+'</th>';
+    t += '<th>☀️</th><th>🌙</th></tr>';
+    d.days.forEach(function(r, i){
+      var dt = new Date(CY, CM-1, r.day);
+      var dw = ['Su','Mo','Tu','We','Th','Fr','Sa'][dt.getDay()];
+      t += '<tr><td class="dl" onclick="showCovDay('+i+')" title="Click for names">'+r.day+' '+dw+'</td>';
+      d.hours[i].forEach(function(n, hh){
+        var min = (hh>=9 && hh<21) ? s.min_day : s.min_night;
+        t += '<td class="h" style="background:'+covColor(n,min)+'" title="'+r.date+' '+hh+':00 — '+n+' on shift">'+n+'</td>';
+      });
+      t += '<td class="'+(r.D_short?'cov-low':'cov-ok')+'" style="font-weight:700">'+r.D+'</td>';
+      t += '<td class="'+(r.N_short?'cov-low':'cov-ok')+'" style="font-weight:700">'+r.N+'</td></tr>';
+    });
+    document.getElementById('covHeat').innerHTML = t;
+    // problems
+    var p = '';
+    d.warnings.forEach(function(w){
+      p += '<div class="alert al-r">'+(w.shift==='D'?'☀️':'🌙')+' '+escHtml(w.msg)
+        + ' <button class="btn bgr bsm no-print" style="margin-left:6px" onclick="openCoverFor(\''+w.date+'\',\''+w.shift+'\')">Find cover</button></div>';
+    });
+    d.violations.forEach(function(v){
+      p += '<div class="alert al-y">⚖️ '+escHtml(v.msg)+'</div>';
+    });
+    document.getElementById('covProblems').innerHTML = p || '<div class="alert al-g">✅ No gaps and no rule problems this month.</div>';
+    document.getElementById('covProbCount').textContent = (d.warnings.length + d.violations.length) + ' item(s)';
+  });
+}
+function showCovDay(i){
+  var r = COV.days[i];
+  var offs = Object.keys(r.by_office).map(function(o){ return o+': ☀️'+r.by_office[o].D+' 🌙'+r.by_office[o].N; }).join('\n');
+  alert(r.date+'\n\n☀️ Day ('+r.D+'): '+(r.D_names.join(', ')||'—')+'\n\n🌙 Night ('+r.N+'): '+(r.N_names.join(', ')||'—')+(offs?'\n\n'+offs:''));
+}
+function saveCovSettings(){
+  api('POST','/api/coverage/settings',{
+    cov_min_day: document.getElementById('cvMinD').value,
+    cov_min_night: document.getElementById('cvMinN').value,
+    cov_max_consec: document.getElementById('cvConsec').value,
+    cov_max_hours: document.getElementById('cvHours').value,
+    cov_cycle_len: document.getElementById('cvCycle').value,
+    cov_count_trainees: document.getElementById('cvTrainees').value
+  }).then(function(r){ if(r.ok){ toast('Rules saved','ok'); loadCoverage(); } else toast(r.error||'Error','err'); });
+}
+
+// coverage rows + rule highlights inside the Schedule Editor
+function decorateSchedule(){
+  api('GET','/api/coverage/'+CY+'/'+CM).then(function(d){
+    COV = d;
+    var s = d.settings, body = document.getElementById('schBody');
+    if(!body) return;
+    var excl = {}; d.excluded.forEach(function(n){ excl[n]=1; });
+    // tag excluded people
+    (SCHEDULE_DATA.employees||[]).forEach(function(row){
+      if(excl[row.user.name]){
+        var c = document.getElementById('c-'+row.user.id+'-1');
+        if(c){ var nm = c.parentNode.querySelector('.emp-cell .ea + div > div'); if(nm && !nm.querySelector('.excl-tag')) nm.insertAdjacentHTML('beforeend','<span class="excl-tag" title="Not counted in coverage">not counted</span>'); }
+      }
+    });
+    // rule violations
+    d.violations.forEach(function(v){
+      var day = parseInt(v.date.split('-')[2],10);
+      var c = document.getElementById('c-'+v.user_id+'-'+day);
+      if(c){ c.classList.add('vio'); c.title = v.msg; }
+    });
+    // coverage rows
+    var mk = function(lbl, key, min){
+      var h = '<tr class="covrow"><td class="emp-cell">'+lbl+' <span style="font-weight:400;color:var(--mu)">(min '+min+')</span></td>';
+      d.days.forEach(function(r){
+        var n = r[key];
+        h += '<td class="'+(n<min?'cov-low':(n>min+2?'cov-hi':'cov-ok'))+'" title="'+r[key+'_names'].join(', ')+'">'+n+'</td>';
+      });
+      return h + '<td></td></tr>';
+    };
+    body.insertAdjacentHTML('beforeend', mk('☀️ On Day','D',s.min_day) + mk('🌙 On Night','N',s.min_night));
+    var vb = document.getElementById('schVio');
+    if(vb){
+      var n = d.warnings.length, m = d.violations.length;
+      vb.innerHTML = (n||m)
+        ? '<div class="alert al-y">⚠️ '+n+' short shift(s) and '+m+' rule problem(s) this month — cells with a red frame break a rule (hover to see why). <a href="#" onclick="navTo(\'coverage\');return false" style="color:inherit;font-weight:700">Open Coverage →</a></div>'
+        : '<div class="alert al-g">✅ Coverage and rules are OK for this month.</div>';
+    }
+  });
+}
+
+// ─── Keyboard editing ───
+function toggleKB(){
+  KB_MODE = !KB_MODE;
+  document.getElementById('kbBtn').classList.toggle('bp', KB_MODE);
+  document.getElementById('kbBtn').classList.toggle('bgr', !KB_MODE);
+  document.getElementById('kbHint').style.display = KB_MODE ? 'block' : 'none';
+  if(!KB_MODE) kbSelect(null);
+}
+function cellClick(uid, day){
+  if(KB_MODE) kbSelect({uid:uid, day:day});
+  else openShiftEdit(uid, day);
+}
+function kbSelect(sel){
+  document.querySelectorAll('.sch td.ksel').forEach(function(c){ c.classList.remove('ksel'); });
+  KB_SEL = sel;
+  if(sel){
+    var c = document.getElementById('c-'+sel.uid+'-'+sel.day);
+    if(c){ c.classList.add('ksel'); c.scrollIntoView({block:'nearest', inline:'nearest'}); }
+  }
+}
+function kbMove(dr, dd){
+  if(!KB_SEL || !SCHEDULE_DATA) return;
+  var ids = SCHEDULE_DATA.employees.map(function(e){ return e.user.id; });
+  var r = ids.indexOf(KB_SEL.uid) + dr, day = KB_SEL.day + dd;
+  r = Math.max(0, Math.min(ids.length-1, r));
+  day = Math.max(1, Math.min(SCHEDULE_DATA.days, day));
+  kbSelect({uid: ids[r], day: day});
+}
+function kbSet(code){
+  var sel = KB_SEL;
+  api('POST','/api/schedule',{user_id:sel.uid, year:CY, month:CM, day:sel.day, shift_code:code}).then(function(r){
+    if(!r.ok) return toast(r.error||'Error','err');
+    var emp = SCHEDULE_DATA.employees.find(function(e){ return e.user.id===sel.uid; });
+    if(emp){ if(code==='BLANK') delete emp.shifts[String(sel.day)]; else emp.shifts[String(sel.day)] = code; }
+    var c = document.getElementById('c-'+sel.uid+'-'+sel.day);
+    if(c){
+      if(code==='BLANK') c.innerHTML = '<span style="display:block;width:100%;height:18px"></span>';
+      else { var s = SHIFTS[code]; c.innerHTML = '<span style="background:'+s.bg+';color:'+s.color+';padding:2px 4px;border-radius:4px;font-size:9px;font-weight:700;font-family:monospace">'+s.icon+' '+code+'</span>'; }
+    }
+    clearTimeout(window._kbT);
+    window._kbT = setTimeout(function(){ var keep = KB_SEL; loadSchedule(); setTimeout(function(){ kbSelect(keep); }, 400); }, 1500);
+  });
+  kbMove(0, 1);
+}
+document.addEventListener('keydown', function(e){
+  if(!KB_MODE || !KB_SEL) return;
+  if(!document.getElementById('v-schedule') || !document.getElementById('v-schedule').classList.contains('on')) return;
+  if(/INPUT|TEXTAREA|SELECT/.test((e.target||{}).tagName||'')) return;
+  var k = e.key.toLowerCase();
+  if(k==='arrowright'){ kbMove(0,1); e.preventDefault(); }
+  else if(k==='arrowleft'){ kbMove(0,-1); e.preventDefault(); }
+  else if(k==='arrowdown'){ kbMove(1,0); e.preventDefault(); }
+  else if(k==='arrowup'){ kbMove(-1,0); e.preventDefault(); }
+  else if(k==='enter'){ openShiftEdit(KB_SEL.uid, KB_SEL.day); e.preventDefault(); }
+  else if(k==='escape'){ kbSelect(null); }
+  else if(k==='delete' || k==='backspace'){ kbSet('BLANK'); e.preventDefault(); }
+  else if(KB_KEYS[k]){ kbSet(KB_KEYS[k]); e.preventDefault(); }
+});
+
+// ─── Rule check before saving a single shift ───
+function checkThen(changes, proceed){
+  api('POST','/api/schedule/check',{changes:changes}).then(function(r){
+    var msgs = (r.violations||[]).map(function(v){ return '• '+v.msg; })
+      .concat((r.coverage||[]).filter(function(c){ return c.short; }).map(function(c){
+        return '• '+c.date+' '+(c.shift==='D'?'Day':'Night')+' would have '+c.after+' (minimum '+c.min+')'; }));
+    if(!msgs.length || confirm('⚠️ This change causes:\n\n'+msgs.join('\n')+'\n\nSave anyway?')) proceed();
+  }).catch(proceed);
+}
+
+// ─── Absence & cover ───
+function markAbsent(){
+  if(!shiftEdit) return;
+  var code = document.getElementById('absCode').value;
+  var dt = padDate(shiftEdit.year, shiftEdit.month, shiftEdit.day);
+  var uid = shiftEdit.user_id;
+  api('POST','/api/absence',{user_id:uid, date:dt, code:code}).then(function(r){
+    if(!r.ok) return toast(r.error||'Error','err');
+    closeModal('mShift'); loadSchedule();
+    if(!r.lost_shift){ toast('Marked as '+code+' (was not working that day)','ok'); return; }
+    showCover(dt, r.lost_shift, r.candidates, 'Lost shift: '+(r.lost_shift==='D'?'☀️ Day':'🌙 Night')+' on '+fmtDate(dt));
+  });
+}
+function openCoverFor(dt, kind){
+  api('GET','/api/replacements?date='+dt+'&shift='+kind).then(function(r){
+    showCover(dt, kind, r.candidates, 'Need one more on '+(kind==='D'?'☀️ Day':'🌙 Night')+' — '+fmtDate(dt));
+  });
+}
+function showCover(dt, kind, list, head){
+  document.getElementById('coverHead').innerHTML = escHtml(head)+'<br>Best options first: free that day, no rule problems, fewest hours this month.';
+  var code = kind==='D' ? 'D' : 'N';
+  var h = '';
+  (list||[]).forEach(function(c){
+    h += '<div class="cand'+(c.ok?'':' bad')+'"><div><div style="font-weight:600;font-size:13px">'+escHtml(c.name)+'</div>'
+      + '<div style="font-size:11px;color:var(--mu)">'+escHtml(c.office)+' · '+c.month_hours+'h this month'
+      + (c.ok ? '' : '<br><span style="color:#c53030">'+c.issues.map(escHtml).join('<br>')+'</span>')+'</div></div>'
+      + '<button class="btn '+(c.ok?'bp':'bgr')+' bsm" onclick="assignCover('+c.user_id+',\''+dt+'\',\''+code+'\')">Assign '+code+'</button></div>';
+  });
+  document.getElementById('coverList').innerHTML = h || '<div class="alert al-r">Nobody is free that day.</div>';
+  openModal('mCover');
+}
+function assignCover(uid, dt, code){
+  api('POST','/api/cover',{user_id:uid, date:dt, code:code}).then(function(r){
+    if(r.ok){ closeModal('mCover'); toast('✅ Cover assigned','ok');
+      if(document.getElementById('v-coverage').classList.contains('on')) loadCoverage(); else loadSchedule(); }
+    else toast(r.error||'Error','err');
+  });
+}
+
+// ─── Change log ───
+function loadChanges(){
+  var u = document.getElementById('chUser'), src = document.getElementById('chSource').value;
+  if(u.options.length <= 1){
+    api('GET','/api/users').then(function(us){
+      us.filter(function(x){return x.role==='employee';}).forEach(function(x){
+        u.insertAdjacentHTML('beforeend','<option value="'+x.id+'">'+escHtml(x.name)+'</option>'); });
+    });
+  }
+  var q = '/api/changelog?limit=500' + (u.value?'&user_id='+u.value:'') + (src?'&source='+src:'');
+  var SRC = {edit:'✏️ Edit',self:'🙋 Self',swap:'🔄 Swap',draft:'📝 Proposal',leave:'✈️ Leave',absence:'🚑 Absence',
+             cover:'🛟 Cover',copy:'📋 Copy',import:'📥 Import',clear:'🗑️ Clear'};
+  api('GET', q).then(function(rows){
+    document.getElementById('chBody').innerHTML = rows.length ? rows.map(function(c){
+      return '<tr><td style="white-space:nowrap">'+c.ts+'</td><td>'+escHtml(c.actor)+'</td><td>'+escHtml(c.user)+'</td>'
+        + '<td style="white-space:nowrap">'+(c.date?fmtDate(c.date):'')+'</td>'
+        + '<td style="white-space:nowrap">'+(c.old||c.new ? (c.old?shiftBadge(c.old):'<i style="color:var(--mu)">empty</i>')+' → '+(c.new?shiftBadge(c.new):'<i style="color:var(--mu)">empty</i>') : '')+'</td>'
+        + '<td>'+(SRC[c.source]||c.source)+'</td><td style="font-size:11px;color:var(--mu)">'+escHtml(c.note)+'</td></tr>';
+    }).join('') : '<tr><td colspan="7" style="text-align:center;padding:20px;color:var(--mu)">No changes recorded yet</td></tr>';
+  });
+}
+
+// ─── Copy last month ───
+function openCopyMonth(){
+  var pm = CM===1 ? 12 : CM-1, py = CM===1 ? CY-1 : CY;
+  document.getElementById('copyLabel').textContent = 'Fill '+monthName(CY,CM)+' using '+monthName(py,pm)+'.';
+  document.getElementById('copyCycle').value = (COV && COV.settings && COV.settings.cycle_len) || 4;
+  openModal('mCopy');
+}
+function doCopyMonth(){
+  api('POST','/api/schedule/copy-month',{year:CY, month:CM, mode:document.getElementById('copyMode').value,
+    cycle:parseInt(document.getElementById('copyCycle').value,10)||4, overwrite:document.getElementById('copyOver').checked
+  }).then(function(r){
+    if(r.ok){ closeModal('mCopy'); loadSchedule(); toast('✅ '+r.filled+' shifts filled','ok'); }
+    else toast(r.error||'Error','err');
+  });
+}
+
+// ─── Admin dashboard extras ───
+function loadDashExtras(){
+  api('GET','/api/security-check').then(function(r){
+    var el = document.getElementById('secBox');
+    if(!el) return;
+    el.innerHTML = r.weak && r.weak.length
+      ? '<div class="alert al-r"><b>🔐 Passwords to fix ('+r.weak.length+'):</b><br>'+r.weak.map(function(w){
+          return escHtml(w.name)+' ('+escHtml(w.username)+') — '+w.issue; }).join('<br>')
+        +'<br><span style="font-size:11px">Employees → 🔑 to set a new password.</span></div>'
+      : '';
+  });
+  var t = new Date();
+  api('GET','/api/coverage/'+t.getFullYear()+'/'+(t.getMonth()+1)).then(function(d){
+    var el = document.getElementById('todayBox'); if(!el) return;
+    var r = d.days[t.getDate()-1]; if(!r) return;
+    var s = d.settings;
+    var soon = d.warnings.filter(function(w){ var x = new Date(w.date+'T00:00:00'); return x >= new Date(t.toDateString()) && (x - t) < 7*864e5; });
+    el.innerHTML = '<div class="g2">'
+      + '<div class="alert '+(r.D_short?'al-r':'al-g')+'"><b>☀️ Day today: '+r.D+' / min '+s.min_day+'</b><br>'+(r.D_names.map(escHtml).join(', ')||'—')+'</div>'
+      + '<div class="alert '+(r.N_short?'al-r':'al-g')+'"><b>🌙 Night today: '+r.N+' / min '+s.min_night+'</b><br>'+(r.N_names.map(escHtml).join(', ')||'—')+'</div></div>'
+      + (soon.length ? '<div class="alert al-y"><b>Next 7 days:</b><br>'+soon.map(function(w){ return escHtml(w.msg); }).join('<br>')+'</div>'
+                     : '<div class="alert al-g">✅ No gaps in the next 7 days.</div>');
+  });
+}
+
+// ─── Phone calendar (employees) ───
+function openMyCalendar(regen){
+  if(regen && !confirm('Create a new link? The old calendar link will stop updating.')) return;
+  api(regen?'POST':'GET','/api/my-calendar').then(function(r){
+    document.getElementById('calUrl').value = r.url;
+    document.getElementById('calWebcal').href = r.webcal;
+    openModal('mCal');
+  });
+}
+function copyCalUrl(){
+  var i = document.getElementById('calUrl'); i.select();
+  try{ navigator.clipboard.writeText(i.value).then(function(){ toast('Link copied','ok'); }); }
+  catch(e){ document.execCommand('copy'); toast('Link copied','ok'); }
+}
+
 // ─────────────────────────────────────────────
 // INIT
 // ─────────────────────────────────────────────
@@ -1781,6 +2316,7 @@ if('serviceWorker' in navigator){
 }
 
 window.addEventListener('DOMContentLoaded', function(){
+  applyTheme();
   buildNav(0, 0);
   // set default dates
   var today = new Date().toISOString().split('T')[0];
@@ -1915,6 +2451,12 @@ function importFromGSheet(){
         box.textContent = '⚠️ Network error: ' + e;
       }
     });
+}
+
+function downloadGSheet(){
+  // Simple: navigate to endpoint — browser handles the download.
+  var w = window.open('/api/gsheet/export', '_blank');
+  if(!w){ window.location.href = '/api/gsheet/export'; }
 }
 
 </script>

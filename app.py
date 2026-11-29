@@ -8,7 +8,10 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
 app = Flask(__name__)
-app.secret_key = os.environ.get('SECRET_KEY', 'staff-sched-secret-xk29')
+app.secret_key = os.environ.get('SECRET_KEY') or os.urandom(32).hex()
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax',
+                  SESSION_COOKIE_SECURE=bool(os.environ.get('RENDER')),
+                  PERMANENT_SESSION_LIFETIME=timedelta(days=30))
 
 # ── Database: use PostgreSQL on Render, SQLite locally ─────────────────────────
 basedir = os.path.abspath(os.path.dirname(__file__))
@@ -86,12 +89,12 @@ class User(db.Model):
     schedules     = db.relationship('Schedule', backref='user', cascade='all, delete-orphan')
 
     def set_password(self, pw):
-        self.password_hash = generate_password_hash(pw or '')
+        self.password_hash = generate_password_hash(pw) if pw else None
 
     def check_password(self, pw):
-        if not self.password_hash:
-            return (pw or '') == ''
-        return check_password_hash(self.password_hash, pw or '')
+        if not self.password_hash or not pw:
+            return False   # empty passwords are never accepted
+        return check_password_hash(self.password_hash, pw)
 
     def initials(self):
         return ''.join(p[0].upper() for p in self.name.strip().split()[:2])
@@ -273,7 +276,7 @@ def send_push_notification(title, message, priority='default'):
                 req = _ur.Request(url, data=message.encode('utf-8'),
                                   method='POST',
                                   headers={
-                                      'Title': title,
+                                      'Title': '=?UTF-8?B?' + __import__('base64').b64encode(title.encode('utf-8')).decode() + '?=',
                                       'Priority': '3',
                                       'Tags': 'bell'
                                   })
@@ -288,7 +291,7 @@ def send_email_sync(to_email, subject, html_body):
         smtp_srv  = AppSettings.get('smtp_server', 'smtp.gmail.com')
         smtp_port = int(AppSettings.get('smtp_port', '587'))
         smtp_user = AppSettings.get('smtp_user', '')
-        smtp_pass = AppSettings.get('smtp_pass', '')
+        smtp_pass = os.environ.get('SMTP_PASS') or AppSettings.get('smtp_pass', '')
         from_name = AppSettings.get('from_name', 'Staff Scheduler')
         enabled   = AppSettings.get('email_enabled', 'false') == 'true'
         if not enabled or not smtp_user or not to_email:
@@ -313,7 +316,7 @@ def send_email_async(to_email, subject, html_body):
                 smtp_srv  = AppSettings.get('smtp_server', 'smtp.gmail.com')
                 smtp_port = int(AppSettings.get('smtp_port', '587'))
                 smtp_user = AppSettings.get('smtp_user', '')
-                smtp_pass = AppSettings.get('smtp_pass', '')
+                smtp_pass = os.environ.get('SMTP_PASS') or AppSettings.get('smtp_pass', '')
                 from_name = AppSettings.get('from_name', 'Staff Scheduler')
                 enabled   = AppSettings.get('email_enabled', 'false') == 'true'
                 if not enabled or not smtp_user or not to_email:
@@ -480,46 +483,75 @@ def telegram_webhook():
 def pwa_manifest():
     from flask import Response
     manifest = {
+        "id": "/dashboard",
         "name": "Staff Scheduler",
         "short_name": "Scheduler",
         "description": "Staff shift scheduling system",
         "start_url": "/dashboard",
+        "scope": "/",
         "display": "standalone",
         "background_color": "#f0f4f8",
         "theme_color": "#1a9e9e",
         "orientation": "any",
         "icons": [
-            {"src": "https://img.icons8.com/fluency/192/calendar.png", "sizes": "192x192", "type": "image/png"},
-            {"src": "https://img.icons8.com/fluency/512/calendar.png", "sizes": "512x512", "type": "image/png"}
+            {"src": "/static/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+            {"src": "/static/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+            {"src": "/static/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
         ]
     }
-    import json as _json
-    return Response(_json.dumps(manifest), mimetype='application/manifest+json')
+    return Response(json.dumps(manifest), mimetype='application/manifest+json')
 
 @app.route('/sw.js')
 def service_worker():
     from flask import Response
     sw = """
-self.addEventListener('install', e => self.skipWaiting());
-self.addEventListener('activate', e => clients.claim());
+const CACHE = 'sched-v2';
+self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(
+  ['/static/icon-192.png','/static/icon-512.png','/static/apple-touch-icon.png']))); self.skipWaiting(); });
+self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(ks => Promise.all(
+  ks.filter(k => k !== CACHE).map(k => caches.delete(k))))); self.clients.claim(); });
 self.addEventListener('fetch', e => {
-  if(e.request.method !== 'GET') return;
-  e.respondWith(fetch(e.request).catch(() => caches.match(e.request)));
+  const r = e.request;
+  if (r.method !== 'GET' || new URL(r.url).origin !== location.origin) return;
+  e.respondWith(fetch(r).then(res => {
+    if (res.ok && (r.url.includes('/static/') || r.url.includes('/api/my') || r.url.includes('/api/schedule/') || r.mode === 'navigate')) {
+      const cp = res.clone(); caches.open(CACHE).then(c => c.put(r, cp));
+    }
+    return res;
+  }).catch(() => caches.match(r)));
 });
 """
-    return Response(sw, mimetype='application/javascript')
+    return Response(sw, mimetype='application/javascript', headers={'Service-Worker-Allowed': '/'})
+
+_LOGIN_FAILS = {}   # ip -> [timestamps]
+
+def _client_ip():
+    return (request.headers.get('X-Forwarded-For', request.remote_addr or '') or '').split(',')[0].strip()
 
 @app.route('/', methods=['GET', 'POST'])
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if request.method == 'POST':
+        ip  = _client_ip()
+        now = datetime.utcnow().timestamp()
+        fails = [t for t in _LOGIN_FAILS.get(ip, []) if now - t < 900]
+        _LOGIN_FAILS[ip] = fails
+        if len(fails) >= 8:
+            return render_template('login.html', error='Too many failed attempts. Try again in 15 minutes.')
         username = (request.form.get('username') or '').strip().lower()
         password = request.form.get('password') or ''
         if not username:
             return render_template('login.html', error='Please enter your username.')
         user = User.query.filter(db.func.lower(User.username) == username).first()
-        if not user or not user.check_password(password):
+        first_setup = bool(user and user.role == 'admin' and not user.password_hash and password == '')
+        if not first_setup and (not user or not user.check_password(password)):
+            fails.append(now)
             return render_template('login.html', error='Incorrect username or password.')
+        if first_setup:
+            session.clear(); session['setup_uid'] = user.id
+            return redirect(url_for('first_setup'))
+        _LOGIN_FAILS.pop(ip, None)
+        session.permanent = True
         session['user_id'] = user.id
         return redirect(url_for('dashboard'))
     if 'user_id' in session:
@@ -528,6 +560,25 @@ def login():
             return redirect(url_for('dashboard'))
         session.clear()
     return render_template('login.html')
+
+@app.route('/setup', methods=['GET', 'POST'])
+def first_setup():
+    """Admin has no password yet → must choose one before anything else."""
+    uid = session.get('setup_uid')
+    u = db.session.get(User, uid) if uid else None
+    if not u or u.password_hash:
+        session.pop('setup_uid', None)
+        return redirect(url_for('login'))
+    if request.method == 'POST':
+        p1 = request.form.get('password') or ''; p2 = request.form.get('confirm') or ''
+        if len(p1) < 6:
+            return render_template('login.html', setup=True, error='Password must be at least 6 characters.')
+        if p1 != p2:
+            return render_template('login.html', setup=True, error='Passwords do not match.')
+        u.set_password(p1); db.session.commit()
+        session.clear(); session.permanent = True; session['user_id'] = u.id
+        return redirect(url_for('dashboard'))
+    return render_template('login.html', setup=True)
 
 @app.route('/logout')
 def logout():
@@ -566,10 +617,10 @@ def api_change_password():
     data = request.get_json()
     old  = data.get('old', '')
     new  = data.get('new', '')
-    if u.role != 'admin' and not u.check_password(old):
+    if u.password_hash and not u.check_password(old):
         return jsonify(ok=False, error='Current password incorrect'), 400
-    if not new or len(new) < 4:
-        return jsonify(ok=False, error='Password must be at least 4 characters'), 400
+    if not new or len(new) < 6:
+        return jsonify(ok=False, error='Password must be at least 6 characters'), 400
     u.set_password(new)
     db.session.commit()
     return jsonify(ok=True)
@@ -605,6 +656,8 @@ def api_add_user():
         vac_days=int(d.get('vac_days', 21)), sick_days=int(d.get('sick_days', 14)),
         shift_pattern=idx % len(SHIFT_PATTERNS)
     )
+    if len(d.get('password') or '') < 6:
+        return jsonify(ok=False, error='Password must be at least 6 characters'), 400
     u.set_password(d.get('password', ''))
     db.session.add(u); db.session.commit()
     now = datetime.utcnow()
@@ -642,7 +695,7 @@ def api_set_password(uid):
     u  = db.session.get(User, uid)
     if not u: return jsonify(ok=False, error='Not found'), 404
     pw = (request.get_json() or {}).get('password', '')
-    if len(pw) < 4: return jsonify(ok=False, error='Minimum 4 characters'), 400
+    if len(pw) < 6: return jsonify(ok=False, error='Minimum 6 characters'), 400
     u.set_password(pw); db.session.commit()
     return jsonify(ok=True)
 
@@ -697,13 +750,17 @@ def api_update_shift():
     code  = d.get('shift_code','DOF')
     hrs   = d.get('hours')
     # Special: BLANK = delete the entry (show empty cell)
+    emp_u = db.session.get(User, uid)
     if code == 'BLANK':
         s = Schedule.query.filter_by(user_id=uid, year=year, month=month, day=day).first()
-        if s: db.session.delete(s)
+        if s:
+            log_change(emp_u, date(year, month, day), s.shift_code, '', 'edit')
+            db.session.delete(s)
         db.session.commit()
         return jsonify(ok=True)
     if code not in SHIFTS: return jsonify(ok=False, error='Invalid shift'), 400
     s = Schedule.query.filter_by(user_id=uid, year=year, month=month, day=day).first()
+    if emp_u: log_change(emp_u, date(year, month, day), s.shift_code if s else '', code, 'edit')
     if s:
         s.shift_code = code
         if hrs is not None: s.hours = float(hrs) if hrs != '' else None
@@ -724,6 +781,7 @@ def api_clear_month():
     q = Schedule.query.filter_by(year=year, month=month)
     if uid: q = q.filter_by(user_id=uid)
     deleted = q.delete()
+    log_bulk('clear', f'Cleared {MONTHS[month-1]} {year} ({deleted} cells)')
     db.session.commit()
     return jsonify(ok=True, deleted=deleted)
 
@@ -742,11 +800,7 @@ def api_my_schedule_update():
     day  = int(d.get('day'))
     code = d.get('shift_code', 'DOF')
     if code not in SHIFTS: return jsonify(ok=False, error='Invalid shift'), 400
-    s = Schedule.query.filter_by(user_id=u.id, year=year, month=month, day=day).first()
-    if s:
-        s.shift_code = code
-    else:
-        db.session.add(Schedule(user_id=u.id, year=year, month=month, day=day, shift_code=code))
+    set_code(u, date(year, month, day), code, 'self')
     db.session.commit()
     return jsonify(ok=True)
 
@@ -952,6 +1006,7 @@ def api_import_excel():
             if len(debug_rows) < 5:
                 debug_rows.append({'name': emp.name, 'cells': raw_cells})
 
+        log_bulk('import', f'Excel import: {MONTHS[month-1]} {year} — {updated} cells')
         db.session.commit()
         # Build warning from unrecognized
         warn_parts = []
@@ -1167,6 +1222,7 @@ def api_import_from_gsheet():
                     db.session.add(Schedule(user_id=emp.id, year=year, month=month, day=day_num, shift_code=code))
                 updated += 1
 
+        log_bulk('import', f'Google Sheet import: {MONTHS[month-1]} {year} — {updated} cells')
         db.session.commit()
 
         # Deduplicate and limit
@@ -1284,24 +1340,18 @@ def api_approve(rid):
         d = req.start_date
         while d <= req.end_date:
             code = 'BL' if req.leave_type == 'sick' else ('OS' if req.leave_type == 'personal' else 'OO')
-            s = Schedule.query.filter_by(user_id=emp.id, year=d.year, month=d.month, day=d.day).first()
-            if s: s.shift_code = code
-            else: db.session.add(Schedule(user_id=emp.id, year=d.year, month=d.month, day=d.day, shift_code=code))
+            set_code(emp, d, code, 'leave', f'Leave request #{req.id}')
             d += timedelta(days=1)
     elif req.type == 'swap':
         tu   = db.session.get(User, req.target_user_id)
         sd   = req.swap_date
-        us   = Schedule.query.filter_by(user_id=emp.id, year=sd.year, month=sd.month, day=sd.day).first()
-        ts   = Schedule.query.filter_by(user_id=tu.id, year=sd.year, month=sd.month, day=sd.day).first()
-        if us and ts:
-            us.shift_code, ts.shift_code = req.target_shift, req.user_shift
+        set_code(emp, sd, req.target_shift or 'DOF', 'swap', f'Swap #{req.id} with {tu.name}')
+        set_code(tu,  sd, req.user_shift or 'DOF',   'swap', f'Swap #{req.id} with {emp.name}')
         # notify target too
         add_notification(tu.id, 'approved', f'✅ Shift swap on {req.swap_date} with {emp.name} was APPROVED.')
     elif req.type == 'draft':
         dd = req.draft_date
-        s  = Schedule.query.filter_by(user_id=emp.id, year=dd.year, month=dd.month, day=dd.day).first()
-        if s: s.shift_code = req.proposed_shift
-        else: db.session.add(Schedule(user_id=emp.id, year=dd.year, month=dd.month, day=dd.day, shift_code=req.proposed_shift))
+        set_code(emp, dd, req.proposed_shift, 'draft', f'Proposal #{req.id}')
     db.session.commit()
     notify_and_email(emp, req, note)
     return jsonify(ok=True)
@@ -1349,7 +1399,7 @@ def api_get_settings():
         smtp_server  = AppSettings.get('smtp_server', 'smtp.gmail.com'),
         smtp_port    = AppSettings.get('smtp_port',   '587'),
         smtp_user    = AppSettings.get('smtp_user',   ''),
-        smtp_pass    = AppSettings.get('smtp_pass',   ''),
+        smtp_pass    = '••••••••' if (AppSettings.get('smtp_pass', '') or os.environ.get('SMTP_PASS')) else '',
         from_name    = AppSettings.get('from_name',   'Staff Scheduler'),
         email_enabled= AppSettings.get('email_enabled','false'),
         day_hours    = AppSettings.get('day_hours',   '12'),
@@ -1367,6 +1417,8 @@ def api_save_settings():
                 'email_enabled','day_hours','night_hours','schedule_locked','ntfy_topic',
                 'gsheet_url'):
         if key in d:
+            if key == 'smtp_pass' and (d[key] or '').startswith('••'):
+                continue
             AppSettings.put(key, d[key])
     return jsonify(ok=True)
 
@@ -1571,10 +1623,9 @@ def api_apply_approved_drafts():
     applied = 0
     for req in drafts:
         dd = req.draft_date
-        s  = Schedule.query.filter_by(user_id=req.user_id, year=dd.year, month=dd.month, day=dd.day).first()
-        if s: s.shift_code = req.proposed_shift
-        else: db.session.add(Schedule(user_id=req.user_id, year=dd.year, month=dd.month, day=dd.day, shift_code=req.proposed_shift))
-        applied += 1
+        if get_code(req.user_id, dd) != req.proposed_shift:
+            set_code(db.session.get(User, req.user_id), dd, req.proposed_shift, 'draft', f'Proposal #{req.id}')
+            applied += 1
     db.session.commit()
     return jsonify(ok=True, applied=applied)
 
@@ -1588,7 +1639,7 @@ def api_test_email():
         smtp_srv  = AppSettings.get('smtp_server', 'smtp.gmail.com')
         smtp_port = int(AppSettings.get('smtp_port', '587'))
         smtp_user = AppSettings.get('smtp_user', '')
-        smtp_pass = AppSettings.get('smtp_pass', '')
+        smtp_pass = os.environ.get('SMTP_PASS') or AppSettings.get('smtp_pass', '')
         from_name = AppSettings.get('from_name', 'Staff Scheduler')
         enabled   = AppSettings.get('email_enabled', 'false') == 'true'
         if not enabled:
@@ -1625,6 +1676,508 @@ def api_stats():
                    recent=[r.to_dict() for r in recent])
 
 # ─────────────────────────────────────────────
+# COVERAGE · RULES · CHANGE LOG · ABSENCE · EXPORT   (v2)
+# ─────────────────────────────────────────────
+class ChangeLog(db.Model):
+    id         = db.Column(db.Integer, primary_key=True)
+    ts         = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+    actor_id   = db.Column(db.Integer)
+    actor_name = db.Column(db.String(100), default='')
+    user_id    = db.Column(db.Integer, index=True)
+    user_name  = db.Column(db.String(100), default='')
+    date       = db.Column(db.Date)
+    old_code   = db.Column(db.String(10), default='')
+    new_code   = db.Column(db.String(10), default='')
+    source     = db.Column(db.String(20), default='edit')   # edit|self|swap|draft|leave|absence|cover|copy|import
+    note       = db.Column(db.Text, default='')
+
+    def to_dict(self):
+        return dict(id=self.id, ts=self.ts.strftime('%Y-%m-%d %H:%M') if self.ts else '',
+                    actor=self.actor_name or '', user_id=self.user_id, user=self.user_name or '',
+                    date=str(self.date) if self.date else '', old=self.old_code or '',
+                    new=self.new_code or '', source=self.source or '', note=self.note or '')
+
+DAY_CODES   = ('D', 'DSS', 'DS')
+NIGHT_CODES = ('N', 'NSS', 'NS')
+TRAINEE_CODES = ('DS', 'NS')
+LEAVE_CODES = ('BL', 'OO', 'OS')
+CYR_CODES = {'D': '12 д', 'N': '12 н', 'DSS': '12 д сс', 'NSS': '12 н сс', 'DS': '12 д/с',
+             'NS': '12 н/с', 'BL': 'б/л', 'OO': 'о/о', 'OS': 'о/с', 'DOF': 'д/оф'}
+
+def cov_settings():
+    def num(k, d):
+        try: return int(float(AppSettings.get(k, str(d)) or d))
+        except Exception: return d
+    return dict(
+        excluded   = AppSettings.get('cov_excluded', ''),
+        min_day    = num('cov_min_day', 3),
+        min_night  = num('cov_min_night', 3),
+        max_consec = num('cov_max_consec', 4),
+        max_hours  = num('cov_max_hours', 0),
+        count_trainees = AppSettings.get('cov_count_trainees', 'true') == 'true',
+        cycle_len  = num('cov_cycle_len', 4),
+    )
+
+def is_excluded(u, cfg=None):
+    cfg = cfg or cov_settings()
+    words = [w.strip().lower() for w in (cfg['excluded'] or '').split(',') if w.strip()]
+    hay = ' '.join([(u.location or ''), (u.office or ''), (u.department or '')]).lower()
+    return any(w in hay for w in words)
+
+def office_of(u):
+    return (u.office or u.location or 'Other').strip() or 'Other'
+
+def log_change(user, d, old, new, source, note='', actor=None):
+    if (old or '') == (new or ''):
+        return
+    a = actor or current_user()
+    db.session.add(ChangeLog(actor_id=a.id if a else None, actor_name=a.name if a else 'system',
+                             user_id=user.id, user_name=user.name, date=d,
+                             old_code=old or '', new_code=new or '', source=source, note=note))
+
+def log_bulk(source, note):
+    a = current_user()
+    db.session.add(ChangeLog(actor_id=a.id if a else None, actor_name=a.name if a else 'system',
+                             user_id=None, user_name='— whole team —', source=source, note=note))
+
+def get_code(uid, d):
+    s = Schedule.query.filter_by(user_id=uid, year=d.year, month=d.month, day=d.day).first()
+    return s.shift_code if s else ''
+
+def set_code(user, d, code, source, note=''):
+    """Set (or clear with '') a cell and log it. Caller commits."""
+    s = Schedule.query.filter_by(user_id=user.id, year=d.year, month=d.month, day=d.day).first()
+    old = s.shift_code if s else ''
+    if not code:
+        if s: db.session.delete(s)
+    elif s:
+        s.shift_code = code
+    else:
+        db.session.add(Schedule(user_id=user.id, year=d.year, month=d.month, day=d.day, shift_code=code))
+    log_change(user, d, old, code, source, note)
+    return old
+
+def _codes_map(users, start, end, overrides=None):
+    """{uid: {date: code}} for range, with optional overrides {(uid,date): code}."""
+    ids = [u.id for u in users]
+    m = {uid: {} for uid in ids}
+    if ids:
+        q = Schedule.query.filter(Schedule.user_id.in_(ids))
+        months = set()
+        d = start
+        while d <= end:
+            months.add((d.year, d.month)); d += timedelta(days=1)
+        conds = [db.and_(Schedule.year == y, Schedule.month == mo) for y, mo in months]
+        for s in q.filter(db.or_(*conds)).all():
+            try: dd = date(s.year, s.month, s.day)
+            except ValueError: continue
+            if start <= dd <= end: m[s.user_id][dd] = s.shift_code
+    for (uid, dd), c in (overrides or {}).items():
+        if uid in m: m[uid][dd] = c
+    return m
+
+def _kind(code):
+    if code in DAY_CODES: return 'D'
+    if code in NIGHT_CODES: return 'N'
+    return ''
+
+def rule_violations(user, codes, start, end, cfg):
+    """codes: {date: code} covering at least start-7 .. end+1. Returns list of dicts."""
+    out = []
+    d = start
+    while d <= end:
+        k  = _kind(codes.get(d, ''))
+        kp = _kind(codes.get(d - timedelta(days=1), ''))
+        if k == 'D' and kp == 'N':
+            out.append(dict(user_id=user.id, user=user.name, date=str(d), rule='no_rest',
+                            msg=f'{user.name}: Night on {d - timedelta(days=1)} then Day on {d} — 0h rest'))
+        if k:
+            run = 1; x = d - timedelta(days=1)
+            while _kind(codes.get(x, '')) and run <= 31:
+                run += 1; x -= timedelta(days=1)
+            nxt = _kind(codes.get(d + timedelta(days=1), ''))
+            if run > cfg['max_consec'] and not nxt:
+                out.append(dict(user_id=user.id, user=user.name, date=str(d), rule='consecutive',
+                                msg=f'{user.name}: {run} working days in a row ending {d} (max {cfg["max_consec"]})'))
+        d += timedelta(days=1)
+    if cfg['max_hours']:
+        hrs = 0
+        d = start
+        while d <= end:
+            k = _kind(codes.get(d, ''))
+            if k == 'D': hrs += user.day_hours or 12
+            elif k == 'N': hrs += user.night_hours or 12
+            d += timedelta(days=1)
+        if hrs > cfg['max_hours']:
+            out.append(dict(user_id=user.id, user=user.name, date=str(end), rule='hours',
+                            msg=f'{user.name}: {hrs:g}h this month (max {cfg["max_hours"]}h)'))
+    return out
+
+def team_users(include_excluded=False, cfg=None):
+    cfg = cfg or cov_settings()
+    us = User.query.filter_by(is_active=True, role='employee').order_by(User.sort_order, User.name).all()
+    return us if include_excluded else [u for u in us if not is_excluded(u, cfg)]
+
+def compute_coverage(year, month, office=None, overrides=None):
+    cfg   = cov_settings()
+    users = team_users(cfg=cfg)
+    if office:
+        users = [u for u in users if office_of(u) == office]
+    ndays = calendar.monthrange(year, month)[1]
+    start, end = date(year, month, 1), date(year, month, ndays)
+    cmap = _codes_map(users, start - timedelta(days=8), end + timedelta(days=1), overrides)
+    days, hours = [], []
+    def counted(code):
+        return code and (cfg['count_trainees'] or code not in TRAINEE_CODES)
+    for i in range(1, ndays + 1):
+        d = date(year, month, i); prev = d - timedelta(days=1)
+        rec = dict(day=i, date=str(d), D=0, N=0, D_tr=0, N_tr=0, D_names=[], N_names=[], by_office={})
+        for u in users:
+            c = cmap[u.id].get(d, '')
+            k = _kind(c)
+            if not k: continue
+            off = rec['by_office'].setdefault(office_of(u), {'D': 0, 'N': 0})
+            if c in TRAINEE_CODES: rec[k + '_tr'] += 1
+            if counted(c):
+                rec[k] += 1; off[k] += 1
+            rec[k + '_names'].append(u.name + (' (trainee)' if c in TRAINEE_CODES else ''))
+        rec['D_short'] = max(0, cfg['min_day'] - rec['D'])
+        rec['N_short'] = max(0, cfg['min_night'] - rec['N'])
+        days.append(rec)
+        row = []
+        for h in range(24):
+            n = 0
+            for u in users:
+                c  = cmap[u.id].get(d, ''); cp = cmap[u.id].get(prev, '')
+                if (9 <= h < 21 and counted(c) and _kind(c) == 'D') or \
+                   (h >= 21 and counted(c) and _kind(c) == 'N') or \
+                   (h < 9 and counted(cp) and _kind(cp) == 'N'):
+                    n += 1
+            row.append(n)
+        hours.append(row)
+    viol = []
+    for u in users:
+        viol += rule_violations(u, cmap[u.id], start, end, cfg)
+    offices = sorted({office_of(u) for u in team_users(cfg=cfg)})
+    excluded = [u.name for u in team_users(True, cfg) if is_excluded(u, cfg)]
+    warnings = []
+    for r in days:
+        if r['D_short']: warnings.append(dict(date=r['date'], shift='D', msg=f"{r['date']}: Day shift short by {r['D_short']} ({r['D']}/{cfg['min_day']})"))
+        if r['N_short']: warnings.append(dict(date=r['date'], shift='N', msg=f"{r['date']}: Night shift short by {r['N_short']} ({r['N']}/{cfg['min_night']})"))
+    return dict(year=year, month=month, days=days, hours=hours, violations=viol, warnings=warnings,
+                offices=offices, office=office or '', excluded=excluded, settings=cfg,
+                headcount=len(users))
+
+@app.route('/api/coverage/<int:year>/<int:month>')
+@admin_required
+def api_coverage(year, month):
+    return jsonify(compute_coverage(year, month, request.args.get('office') or None))
+
+@app.route('/api/coverage/settings', methods=['POST'])
+@admin_required
+def api_coverage_settings():
+    d = request.get_json() or {}
+    for k in ('cov_excluded', 'cov_min_day', 'cov_min_night', 'cov_max_consec',
+              'cov_max_hours', 'cov_count_trainees', 'cov_cycle_len'):
+        if k in d: AppSettings.put(k, d[k])
+    return jsonify(ok=True, settings=cov_settings())
+
+def check_changes(changes):
+    """changes: [(user, date, code)] → {violations:[new only], coverage:[...]}"""
+    cfg = cov_settings()
+    if not changes: return dict(violations=[], coverage=[])
+    dates = [c[1] for c in changes]
+    start, end = min(dates) - timedelta(days=8), max(dates) + timedelta(days=8)
+    users = {c[0].id: c[0] for c in changes}
+    before = _codes_map(list(users.values()), start, end)
+    ov = {(c[0].id, c[1]): c[2] for c in changes}
+    after = _codes_map(list(users.values()), start, end, ov)
+    viol = []
+    for uid, u in users.items():
+        lo, hi = min(dates) - timedelta(days=1), max(dates) + timedelta(days=cfg['max_consec'] + 1)
+        b = {(v['rule'], v['date']) for v in rule_violations(u, before[uid], lo, hi, cfg)}
+        for v in rule_violations(u, after[uid], lo, hi, cfg):
+            if (v['rule'], v['date']) not in b and v['rule'] != 'hours':
+                viol.append(v)
+    cov = []
+    excluded_ids = {u.id for u in users.values() if is_excluded(u, cfg)}
+    for d in sorted(set(dates)):
+        team = team_users(cfg=cfg)
+        cm_b = _codes_map(team, d, d); cm_a = _codes_map(team, d, d, ov)
+        def cnt(cm, k):
+            return sum(1 for u in team if _kind(cm[u.id].get(d, '')) == k and
+                       (cfg['count_trainees'] or cm[u.id].get(d, '') not in TRAINEE_CODES))
+        for k, mn in (('D', cfg['min_day']), ('N', cfg['min_night'])):
+            b, a = cnt(cm_b, k), cnt(cm_a, k)
+            if b != a or a < mn:
+                cov.append(dict(date=str(d), shift=k, before=b, after=a, min=mn, short=a < mn))
+    return dict(violations=viol, coverage=cov)
+
+@app.route('/api/requests/<int:rid>/check')
+@admin_required
+def api_request_check(rid):
+    r = db.session.get(Request, rid)
+    if not r: return jsonify(violations=[], coverage=[])
+    emp = db.session.get(User, r.user_id)
+    ch = []
+    if r.type == 'swap' and r.target_user_id:
+        tu = db.session.get(User, r.target_user_id)
+        ch = [(emp, r.swap_date, r.target_shift or ''), (tu, r.swap_date, r.user_shift or '')]
+    elif r.type == 'draft':
+        ch = [(emp, r.draft_date, r.proposed_shift)]
+    elif r.type == 'leave':
+        code = 'BL' if r.leave_type == 'sick' else ('OS' if r.leave_type == 'personal' else 'OO')
+        d = r.start_date
+        while d <= r.end_date and len(ch) < 62:
+            ch.append((emp, d, code)); d += timedelta(days=1)
+    return jsonify(check_changes(ch))
+
+@app.route('/api/schedule/check', methods=['POST'])
+@admin_required
+def api_schedule_check():
+    items = (request.get_json() or {}).get('changes', [])
+    ch = []
+    for it in items:
+        u = db.session.get(User, int(it['user_id']))
+        if u: ch.append((u, date(int(it['year']), int(it['month']), int(it['day'])), it.get('shift_code') or ''))
+    return jsonify(check_changes(ch))
+
+def replacement_candidates(d, kind, exclude_uid=None):
+    cfg = cov_settings()
+    team = team_users(cfg=cfg)
+    cmap = _codes_map(team, d - timedelta(days=cfg['max_consec'] + 2), d + timedelta(days=cfg['max_consec'] + 2))
+    ms, me_ = date(d.year, d.month, 1), date(d.year, d.month, calendar.monthrange(d.year, d.month)[1])
+    out = []
+    for u in team:
+        if u.id == exclude_uid: continue
+        c = cmap[u.id].get(d, '')
+        if c and c != 'DOF': continue          # already working or on leave
+        code = 'D' if kind == 'D' else 'N'
+        trial = dict(cmap[u.id]); trial[d] = code
+        v = rule_violations(u, trial, d - timedelta(days=1), d + timedelta(days=cfg['max_consec'] + 1), cfg)
+        v = [x for x in v if x['rule'] != 'hours']
+        hrs = 0; x = ms
+        while x <= me_:
+            k = _kind(cmap[u.id].get(x, ''))
+            hrs += (u.day_hours or 12) if k == 'D' else ((u.night_hours or 12) if k == 'N' else 0)
+            x += timedelta(days=1)
+        out.append(dict(user_id=u.id, name=u.name, office=office_of(u), current=c or '',
+                        month_hours=hrs, ok=not v, issues=[i['msg'] for i in v]))
+    out.sort(key=lambda r: (not r['ok'], r['month_hours'], r['name']))
+    return out
+
+@app.route('/api/replacements')
+@admin_required
+def api_replacements():
+    d = date.fromisoformat(request.args['date'])
+    kind = request.args.get('shift', 'D')
+    ex = request.args.get('exclude', type=int)
+    return jsonify(date=str(d), shift=kind, candidates=replacement_candidates(d, kind, ex))
+
+@app.route('/api/absence', methods=['POST'])
+@admin_required
+def api_absence():
+    """Mark an employee absent on a date; returns cover suggestions for the lost shift."""
+    d   = request.get_json() or {}
+    u   = db.session.get(User, int(d['user_id']))
+    dt  = date.fromisoformat(d['date'])
+    code= d.get('code', 'BL')
+    if code not in SHIFTS: return jsonify(ok=False, error='Invalid code'), 400
+    old = set_code(u, dt, code, 'absence', d.get('note', 'Marked absent'))
+    db.session.commit()
+    kind = _kind(old)
+    add_notification(u.id, 'info', f'📌 Your shift on {dt} was changed to {code} by your manager.')
+    db.session.commit()
+    return jsonify(ok=True, lost_shift=kind, old=old,
+                   candidates=replacement_candidates(dt, kind, u.id) if kind else [])
+
+@app.route('/api/cover', methods=['POST'])
+@admin_required
+def api_cover():
+    d  = request.get_json() or {}
+    u  = db.session.get(User, int(d['user_id']))
+    dt = date.fromisoformat(d['date'])
+    code = d.get('code') or 'D'
+    if code not in SHIFTS: return jsonify(ok=False, error='Invalid code'), 400
+    set_code(u, dt, code, 'cover', d.get('note', 'Covering absence'))
+    add_notification(u.id, 'info', f'📌 You were assigned {code} on {dt} (covering a colleague).')
+    db.session.commit()
+    return jsonify(ok=True)
+
+@app.route('/api/changelog')
+@admin_required
+def api_changelog():
+    q = ChangeLog.query
+    if request.args.get('user_id'): q = q.filter_by(user_id=int(request.args['user_id']))
+    if request.args.get('source'):  q = q.filter_by(source=request.args['source'])
+    lim = min(int(request.args.get('limit', 300)), 2000)
+    return jsonify([c.to_dict() for c in q.order_by(ChangeLog.ts.desc(), ChangeLog.id.desc()).limit(lim).all()])
+
+@app.route('/api/schedule/copy-month', methods=['POST'])
+@admin_required
+def api_copy_month():
+    """Fill a month from the previous one. mode='rotation' continues each person's cycle,
+    mode='dates' copies day N → day N. Only empty cells are filled unless overwrite=true."""
+    d  = request.get_json() or {}
+    ty, tm = int(d['year']), int(d['month'])
+    fy, fm = (ty, tm - 1) if tm > 1 else (ty - 1, 12)
+    mode   = d.get('mode', 'rotation')
+    over   = bool(d.get('overwrite'))
+    cyc    = int(d.get('cycle') or cov_settings()['cycle_len'] or 4)
+    fdays, tdays = calendar.monthrange(fy, fm)[1], calendar.monthrange(ty, tm)[1]
+    users = User.query.filter_by(is_active=True, role='employee').all()
+    filled = 0
+    for u in users:
+        src = {s.day: s.shift_code for s in Schedule.query.filter_by(user_id=u.id, year=fy, month=fm).all()}
+        if not src: continue
+        dst = {s.day: s for s in Schedule.query.filter_by(user_id=u.id, year=ty, month=tm).all()}
+        for j in range(1, tdays + 1):
+            if j in dst and not over: continue
+            code = ''
+            if mode == 'dates':
+                code = src.get(j, '') if j <= fdays else ''
+                if code in LEAVE_CODES: code = ''
+            else:
+                k = fdays + j            # same position in the cycle, inside the source month
+                while k > fdays: k -= cyc
+                while k >= 1:
+                    c = src.get(k, '')
+                    if c in LEAVE_CODES:  # leave isn't part of the rotation → look one cycle back
+                        k -= cyc; continue
+                    code = c; break
+            if not code: continue
+            set_code(u, date(ty, tm, j), code, 'copy', f'Copied from {MONTHS[fm-1]} ({mode})')
+            filled += 1
+    db.session.commit()
+    return jsonify(ok=True, filled=filled)
+
+# ── Export for the Team Performance Dashboard ──
+def _export_token():
+    t = AppSettings.get('export_token', '')
+    if not t:
+        import secrets
+        t = secrets.token_urlsafe(24); AppSettings.put('export_token', t)
+    return t
+
+@app.route('/api/export/token', methods=['GET', 'POST'])
+@admin_required
+def api_export_token():
+    if request.method == 'POST':
+        import secrets
+        AppSettings.put('export_token', secrets.token_urlsafe(24))
+    return jsonify(token=_export_token(), url=request.host_url.rstrip('/') + '/api/export/schedule')
+
+@app.route('/api/export/schedule', methods=['GET', 'OPTIONS'])
+def api_export_schedule():
+    """Read-only JSON for the offline dashboard. Auth: ?token= or X-Export-Token header."""
+    from flask import Response
+    hdr = {'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-Export-Token',
+           'Access-Control-Allow-Methods': 'GET, OPTIONS', 'Cache-Control': 'no-store'}
+    if request.method == 'OPTIONS':
+        return Response('', 204, hdr)
+    tok = request.headers.get('X-Export-Token') or request.args.get('token', '')
+    real = AppSettings.get('export_token', '')
+    import hmac
+    if not real or not hmac.compare_digest(tok, real):
+        return Response(json.dumps({'error': 'invalid token'}), 401, hdr, mimetype='application/json')
+    today = date.today()
+    y = request.args.get('year', type=int) or today.year
+    m = request.args.get('month', type=int) or today.month
+    months = max(1, min(int(request.args.get('months', 1)), 12))
+    cfg = cov_settings()
+    out = dict(generated=datetime.utcnow().isoformat() + 'Z', excluded_rule=cfg['excluded'],
+               shift_codes=CYR_CODES, months=[])
+    for i in range(months):
+        mm, yy = m - i, y
+        while mm < 1: mm += 12; yy -= 1
+        nd = calendar.monthrange(yy, mm)[1]
+        emps = []
+        for u in team_users(cfg=cfg):
+            rows = {s.day: s.shift_code for s in Schedule.query.filter_by(user_id=u.id, year=yy, month=mm).all()}
+            shifts = {str(dd): rows.get(dd, '') for dd in range(1, nd + 1)}
+            worked = sum(1 for c in rows.values() if _kind(c))
+            emps.append(dict(name=u.name, username=u.username, office=office_of(u),
+                             department=u.department or '', shifts=shifts,
+                             shifts_cyr={k: CYR_CODES.get(v, v) for k, v in shifts.items()},
+                             days_worked=worked,
+                             day_shifts=sum(1 for c in rows.values() if _kind(c) == 'D'),
+                             night_shifts=sum(1 for c in rows.values() if _kind(c) == 'N'),
+                             sick=sum(1 for c in rows.values() if c == 'BL'),
+                             vacation=sum(1 for c in rows.values() if c in ('OO', 'OS'))))
+        cov = compute_coverage(yy, mm)
+        out['months'].append(dict(year=yy, month=mm, days=nd, employees=emps,
+            coverage=[dict(date=r['date'], D=r['D'], N=r['N'], D_short=r['D_short'], N_short=r['N_short'])
+                      for r in cov['days']],
+            changes=[c.to_dict() for c in ChangeLog.query.filter(
+                ChangeLog.date >= date(yy, mm, 1), ChangeLog.date <= date(yy, mm, nd)).order_by(ChangeLog.ts).all()
+                if c.source in ('absence', 'cover', 'swap')]))
+    return Response(json.dumps(out, ensure_ascii=False), 200, hdr, mimetype='application/json')
+
+@app.route('/api/security-check')
+@admin_required
+def api_security_check():
+    weak = []
+    for u in User.query.filter_by(is_active=True).all():
+        if not u.password_hash:
+            weak.append(dict(id=u.id, name=u.name, username=u.username, issue='no password (cannot log in)'))
+        elif any(check_password_hash(u.password_hash, w) for w in ('pass123', 'admin123', '123456', '1234')):
+            weak.append(dict(id=u.id, name=u.name, username=u.username, issue='default/weak password'))
+    return jsonify(weak=weak)
+
+
+# ── Personal calendar feed (iPhone / Google Calendar subscription) ──
+def _ics_token(u, regen=False):
+    import secrets
+    k = f'ics_{u.id}'
+    t = AppSettings.get(k, '')
+    if not t or regen:
+        t = secrets.token_urlsafe(18); AppSettings.put(k, t)
+    return t
+
+@app.route('/api/my-calendar', methods=['GET', 'POST'])
+@login_required
+def api_my_calendar():
+    u = current_user()
+    t = _ics_token(u, regen=request.method == 'POST')
+    base = request.host_url.rstrip('/').replace('http://', 'https://') if os.environ.get('RENDER') else request.host_url.rstrip('/')
+    url = f'{base}/cal/{t}.ics'
+    return jsonify(url=url, webcal=url.replace('https://', 'webcal://').replace('http://', 'webcal://'))
+
+@app.route('/cal/<token>.ics')
+def ics_feed(token):
+    from flask import Response
+    row = AppSettings.query.filter(AppSettings.key.like('ics_%'), AppSettings.value == token).first()
+    if not row: return Response('Not found', 404)
+    u = db.session.get(User, int(row.key[4:]))
+    if not u: return Response('Not found', 404)
+    start = date.today().replace(day=1) - timedelta(days=62)
+    rows = Schedule.query.filter_by(user_id=u.id).all()
+    ev = []
+    stamp = datetime.utcnow().strftime('%Y%m%dT%H%M%SZ')
+    for sc in rows:
+        try: d = date(sc.year, sc.month, sc.day)
+        except ValueError: continue
+        if d < start: continue
+        code = sc.shift_code; info = SHIFTS.get(code, {})
+        k = _kind(code)
+        if k == 'D':
+            a, b = datetime.combine(d, datetime.min.time()) + timedelta(hours=9), datetime.combine(d, datetime.min.time()) + timedelta(hours=21)
+            line = [f'DTSTART:{a:%Y%m%dT%H%M%S}', f'DTEND:{b:%Y%m%dT%H%M%S}']
+        elif k == 'N':
+            a = datetime.combine(d, datetime.min.time()) + timedelta(hours=21); b = a + timedelta(hours=12)
+            line = [f'DTSTART:{a:%Y%m%dT%H%M%S}', f'DTEND:{b:%Y%m%dT%H%M%S}']
+        elif code in ('BL', 'OO', 'OS'):
+            line = [f'DTSTART;VALUE=DATE:{d:%Y%m%d}', f'DTEND;VALUE=DATE:{d + timedelta(days=1):%Y%m%d}']
+        else:
+            continue
+        ev += ['BEGIN:VEVENT', f'UID:sched-{u.id}-{d:%Y%m%d}@staff-scheduler', f'DTSTAMP:{stamp}', *line,
+               f"SUMMARY:{info.get('icon', '')} {info.get('name', code)} shift", 'END:VEVENT']
+    body = '\r\n'.join(['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Staff Scheduler//EN',
+                         'CALSCALE:GREGORIAN', f'X-WR-CALNAME:My shifts — {u.name}',
+                         'REFRESH-INTERVAL;VALUE=DURATION:PT6H', *ev, 'END:VCALENDAR']) + '\r\n'
+    return Response(body, mimetype='text/calendar', headers={'Cache-Control': 'no-store'})
+
+# ─────────────────────────────────────────────
 # DB SEED
 # ─────────────────────────────────────────────
 def seed_db():
@@ -1634,10 +2187,10 @@ def seed_db():
     defaults = {
         'smtp_server':   'smtp.gmail.com',
         'smtp_port':     '587',
-        'smtp_user':     'davidgerges1510@gmail.com',
-        'smtp_pass':     'ksux zkdn ulqs wlfu',
+        'smtp_user':     os.environ.get('SMTP_USER', ''),
+        'smtp_pass':     '',
         'from_name':     'David Gerges',
-        'email_enabled': 'true',
+        'email_enabled': 'false',
         'day_hours':     '12',
         'night_hours':   '12',
         'ntfy_topic':    'staff-david-2026',
@@ -1647,7 +2200,7 @@ def seed_db():
 
     admin = User(name='David Gerges', username='admin', role='admin',
                  email='davidgerges1510@gmail.com', color='#1a9e9e')
-    admin.set_password('admin123')
+    admin.set_password(os.environ.get('ADMIN_PASSWORD') or None)
     db.session.add(admin)
 
     employees = [
@@ -1668,7 +2221,7 @@ def seed_db():
     for i, (name, uname) in enumerate(employees):
         emp = User(name=name, username=uname, email='', role='employee',
                    color=COLORS[i % len(COLORS)], sort_order=i)
-        emp.set_password('pass123')
+        emp.set_password(None)   # admin sets each password
         db.session.add(emp)
         emp_objs.append(emp)
     db.session.commit()
@@ -1726,6 +2279,10 @@ try:
         db.create_all()
         upgrade_db()
         seed_db()
+        _adm = User.query.filter_by(role='admin').first()
+        if _adm and not _adm.password_hash and os.environ.get('ADMIN_PASSWORD'):
+            _adm.set_password(os.environ['ADMIN_PASSWORD']); db.session.commit()
+            print('✅ Admin password set from ADMIN_PASSWORD')
         print("✅ Database initialized successfully")
 except Exception as _startup_err:
     import traceback
@@ -1743,6 +2300,6 @@ if __name__ == '__main__':
     print(f'  Staff Scheduler System')
     print(f'  Local:   http://127.0.0.1:5000')
     print(f'  Network: http://{local_ip}:5000')
-    print(f'  Admin login: username=admin, password=(empty)')
+    print(f'  Admin login: username=admin (password from ADMIN_PASSWORD env)')
     print(f'{"="*50}\n')
     app.run(host='0.0.0.0', port=5000, debug=False)
