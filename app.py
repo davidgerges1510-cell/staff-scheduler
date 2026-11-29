@@ -2449,8 +2449,7 @@ def api_absence():
     old = set_code(u, dt, code, 'absence', d.get('note', 'Marked absent'))
     db.session.commit()
     kind = _kind(old)
-    add_notification(u.id, 'info', f'📌 Your shift on {dt} was changed to {code} by your manager.')
-    db.session.commit()
+    notify_user(u, '📌 Shift changed', f'Your shift on {dt} was changed to {SHIFTS.get(code, {}).get("name", code)} by your manager.', email=False)
     return jsonify(ok=True, lost_shift=kind, old=old,
                    candidates=replacement_candidates(dt, kind, u.id) if kind else [])
 
@@ -2463,14 +2462,9 @@ def api_cover():
     code = d.get('code') or 'D'
     if code not in SHIFTS: return jsonify(ok=False, error='Invalid code'), 400
     set_code(u, dt, code, 'cover', d.get('note', 'Covering absence'))
-    add_notification(u.id, 'info', f'📌 You were assigned {code} on {dt} (covering a colleague).')
     db.session.commit()
-    if u.email:
-        nm = SHIFTS.get(code, {}).get('name', code)
-        send_email_async(u.email, f'📌 Shift assigned — {dt}',
-            f'<div style="font-family:Arial,sans-serif;font-size:14px"><p>Hi {u.name},</p>'
-            f'<p>You have been assigned a <b>{nm}</b> shift on <b>{dt}</b> to cover a colleague.</p>'
-            f'<p>Please check the Staff Scheduler for details.</p></div>')
+    notify_user(u, f'📌 Shift assigned — {dt}',
+                f'You have been assigned a {SHIFTS.get(code, {}).get("name", code)} shift on {dt} to cover a colleague.')
     return jsonify(ok=True)
 
 @app.route('/api/schedule/publish', methods=['POST'])
