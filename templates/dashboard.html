@@ -1538,7 +1538,7 @@ function loadGsLinks(){
       return '<div style="display:flex;gap:8px;align-items:center;font-size:12px;margin-bottom:4px"><b style="min-width:110px">'+MONTHS[mm-1]+' '+k.slice(0,4)+'</b>'
         + '<a href="'+escHtml(r.links[k])+'" target="_blank" style="color:var(--t);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:420px">'+escHtml(r.links[k])+'</a>'
         + '<button class="btn bgr bsm" onclick="delGsLink(\''+k+'\')">✕</button></div>';
-    }).join('') + (r.script_v < '2' ? '<div class="alert al-y" style="margin-top:6px">⚠️ To also <b>write</b> into these files, update the Apps Script: Copy script → paste → Deploy → Manage deployments → ✏️ → Version: New → Deploy (allow access).</div>' : '')
+    }).join('') + (r.needs_update ? '<div class="alert al-y" style="margin-top:6px">⚠️ To also <b>write</b> into these files, update the Apps Script: Copy script → paste → Deploy → Manage deployments → ✏️ → Version: New → Deploy (allow access).</div>' : '')
     : '<div style="font-size:12px;color:var(--mu)">No extra files — all months use the main link above.</div>';
   });
 }

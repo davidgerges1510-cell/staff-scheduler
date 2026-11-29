@@ -1645,7 +1645,10 @@ def api_gsheet_links():
         else:
             links.pop(key, None)
         AppSettings.put('gsheet_links', json.dumps(links))
-    return jsonify(ok=True, links=links, script_v=AppSettings.get('gsheet_script_v', '1'))
+    main_sid = _extract_gsheet_ids(AppSettings.get('gsheet_url', ''))[0]
+    other_file = any(_extract_gsheet_ids(u)[0] != main_sid for u in links.values())
+    return jsonify(ok=True, links=links, script_v=AppSettings.get('gsheet_script_v', '1'),
+                   needs_update=other_file and AppSettings.get('gsheet_script_v', '1') < '2')
 
 @app.route('/api/gsheet/sync-now', methods=['POST'])
 @admin_required
