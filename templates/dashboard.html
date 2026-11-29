@@ -92,6 +92,8 @@ main{margin-left:240px;padding:24px;min-height:100vh}
 /* STATUS BADGES */
 .stb{display:inline-block;padding:2px 9px;border-radius:20px;font-size:10px;font-weight:700}
 .stpending{background:#fef3c7;color:#744210}
+.stawait{background:#e0f2fe;color:#075985}
+.rc.awaiting_peer{border-color:#38bdf8}.rc.declined{border-color:#e53e3e}
 .stapproved{background:#c6f6d5;color:#276749}
 .strejected{background:#fed7d7;color:#9b2c2c}
 /* SHIFT BADGES */
@@ -304,6 +306,7 @@ body.dark .bgr{color:var(--mu)}
         <button class="btn bgr bsm" id="kbBtn" onclick="toggleKB()">⌨️ Keyboard mode</button>
         <button class="btn bgr bsm" onclick="openCopyMonth()">📋 Fill from last month</button>
         <button class="btn bgr bsm" onclick="window.print()">🖨️ Print / PDF</button>
+        <button class="btn bsuc bsm" onclick="publishSchedule()">📣 Schedule ready — notify team</button>
       </div>
       <div class="kbhint" id="kbHint">Click a cell, then type:
         <kbd>D</kbd> Day · <kbd>N</kbd> Night · <kbd>1</kbd> Day Senior · <kbd>2</kbd> Night Senior · <kbd>3</kbd> Day Trainee · <kbd>4</kbd> Night Trainee ·
@@ -392,6 +395,7 @@ body.dark .bgr{color:var(--mu)}
       <div class="tabs">
         <div class="tab on" onclick="setReqFilter('all',this)">All</div>
         <div class="tab" onclick="setReqFilter('pending',this)">⏳ Pending</div>
+        <div class="tab" onclick="setReqFilter('awaiting_peer',this)">🤝 Waiting colleague</div>
         <div class="tab" onclick="setReqFilter('approved',this)">✅ Approved</div>
         <div class="tab" onclick="setReqFilter('rejected',this)">❌ Rejected</div>
       </div>
@@ -494,6 +498,23 @@ body.dark .bgr{color:var(--mu)}
       <div style="display:flex;gap:10px;flex-wrap:wrap">
         <button class="btn bp" onclick="saveSettings()">💾 Save</button>
         <button class="btn bgr" onclick="gsSyncNow()">🔄 Sync now</button>
+      </div>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <div class="ct"><div class="ct-l">✍️ Write changes back to Google Sheet</div></div>
+      <p style="font-size:13px;color:var(--mu);margin-bottom:8px">When you approve a swap / leave / proposal, mark an absence, assign cover or edit a cell here, the same change is written into your Google Sheet automatically.</p>
+      <ol style="font-size:12px;color:var(--mu);margin:0 0 12px 18px;line-height:1.9">
+        <li>Open your Google Sheet → <b>Extensions → Apps Script</b>.</li>
+        <li>Delete what is there, click <b>Copy script</b> below and paste it. Click 💾 Save.</li>
+        <li><b>Deploy → New deployment</b> → type <b>Web app</b> → Execute as <b>Me</b> → Who has access <b>Anyone</b> → <b>Deploy</b> (allow access when Google asks).</li>
+        <li>Copy the <b>Web app URL</b>, paste it below, click <b>Save</b> then <b>Test</b>.</li>
+      </ol>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px"><button class="btn bgr" onclick="copyAppsScript()">📋 Copy script</button></div>
+      <div class="fg"><label>Apps Script Web app URL</label><input id="gsWriteUrl" placeholder="https://script.google.com/macros/s/.../exec"></div>
+      <div id="gsWriteStatus" style="font-size:12px;color:var(--mu);margin-bottom:10px"></div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <button class="btn bp" onclick="saveGsWrite()">💾 Save</button>
+        <button class="btn bgr" onclick="testGsWrite()">🧪 Test</button>
       </div>
     </div>
     <div class="card" style="margin-top:16px">
@@ -626,10 +647,11 @@ body.dark .bgr{color:var(--mu)}
       </div>
       <div id="swapInfo" style="display:none;margin-bottom:12px;padding:10px;background:#f7fafc;border-radius:8px;font-size:12px"></div>
       <div class="fg"><label>Reason (optional)</label><textarea id="swapReason" placeholder="Why do you need this swap?"></textarea></div>
+      <p style="font-size:12px;color:var(--mu);margin-bottom:10px">1️⃣ Your colleague gets a notification and must accept · 2️⃣ then your manager approves · 3️⃣ the schedule updates.</p>
       <button class="btn bp" onclick="submitSwap()">📤 Submit Request</button>
     </div>
     <div class="card">
-      <div class="ct"><div class="ct-l">My Swap History</div></div>
+      <div class="ct"><div class="ct-l">Swaps (mine and requests to me)</div></div>
       <div id="mySwapList"></div>
     </div>
   </div>
@@ -646,7 +668,7 @@ body.dark .bgr{color:var(--mu)}
         </div>
       </div>
       <div id="mySchedLockMsg" style="display:none;padding:8px 12px;background:#fed7d7;border-radius:8px;font-size:13px;margin-bottom:10px;color:#9b2c2c">🔒 Schedule editing is currently locked by admin.</div>
-      <p style="font-size:12px;color:var(--mu);margin-bottom:8px">Click any day to change your shift directly.</p>
+      <p style="font-size:12px;color:var(--mu);margin-bottom:8px">Click any day to <b>request</b> a change — your manager approves it.</p>
       <div id="mySchedHours" style="font-size:13px;font-weight:600;color:#2d6a4f;margin-bottom:10px"></div>
       <div class="leg" id="mySchedLeg"></div>
       <div class="cg" id="mySchedCal"></div>
@@ -956,7 +978,7 @@ function navTo(id){
     case 'changes':      loadChanges();     break;
     case 'gsheet':       loadGSheet();      break;
     case 'requests':     loadRequests();    break;
-    case 'settings':     loadSettings(); loadExpToken(); break;
+    case 'settings':     loadSettings(); loadExpToken(); loadGsWrite(); break;
     case 'my-schedule':  loadMySchedule();  break;
     case 'team':         loadTeam();        break;
     case 'leave':        loadMyLeave();     break;
@@ -1024,9 +1046,10 @@ function buildLegend(elId){
   document.getElementById(elId).innerHTML = h;
 }
 function statusBadge(st){
-  var c = {pending:'stpending', approved:'stapproved', rejected:'strejected'}[st] || '';
-  var ico = {pending:'⏳', approved:'✅', rejected:'❌'}[st] || '';
-  return '<span class="stb '+c+'">'+ico+' '+st+'</span>';
+  var c = {pending:'stpending', approved:'stapproved', rejected:'strejected', awaiting_peer:'stawait', declined:'strejected'}[st] || '';
+  var ico = {pending:'⏳', approved:'✅', rejected:'❌', awaiting_peer:'🤝', declined:'🚫'}[st] || '';
+  var lbl = {pending:'waiting for manager', awaiting_peer:'waiting for colleague', declined:'declined by colleague'}[st] || st;
+  return '<span class="stb '+c+'">'+ico+' '+lbl+'</span>';
 }
 
 function reqCard(r, isAdmin){
@@ -1046,7 +1069,14 @@ function reqCard(r, isAdmin){
   var acts = '';
   if(isAdmin && r.status === 'pending'){
     acts = '<div style="display:flex;gap:6px;margin-top:9px">'
+      + (r.type==='swap' ? '<span style="font-size:11px;color:#276749;align-self:center">🤝 Both employees agreed</span>' : '')
       + '<button class="btn bsuc bsm" onclick="openAction('+r.id+')">Review</button></div>';
+  }
+  if(!isAdmin && r.status === 'awaiting_peer' && r.target_user_id === ME.id){
+    acts = '<div class="alert al-b" style="margin-top:9px">🔄 <b>'+r.user_name+'</b> wants to swap with you on '+fmtDate(r.swap_date)
+      + ': you would work '+shiftBadge(r.user_shift)+' instead of '+shiftBadge(r.target_shift)+'.'
+      + '<div style="display:flex;gap:6px;margin-top:8px"><button class="btn bsuc bsm" onclick="peerAnswer('+r.id+',true)">✅ Accept</button>'
+      + '<button class="btn bdan bsm" onclick="peerAnswer('+r.id+',false)">❌ Decline</button></div></div>';
   }
   return '<div class="rc '+r.status+'">'
     + '<div class="rh"><div style="display:flex;gap:8px;align-items:center">'
@@ -1472,6 +1502,45 @@ function gsSyncNow(){
     gsStatus();
   });
 }
+function peerAnswer(rid, accept){
+  if(!accept && !confirm('Decline this swap?')) return;
+  api('POST','/api/requests/'+rid+'/peer',{accept:accept}).then(function(r){
+    if(r.ok){ toast(accept?'✅ Accepted — sent to the manager':'Declined', accept?'ok':''); loadMySwap(); }
+    else toast(r.error||'Error','err');
+  });
+}
+function publishSchedule(){
+  var msg = prompt('Notify the team that the '+monthName(CY,CM)+' schedule is ready.\nOptional message:', '');
+  if(msg === null) return;
+  api('POST','/api/schedule/publish',{year:CY, month:CM, message:msg}).then(function(r){
+    if(r.ok) toast('📣 '+r.notified+' people notified','ok'); else toast(r.error||'Error','err');
+  });
+}
+function loadGsWrite(){
+  api('GET','/api/gsheet/write-config').then(function(r){
+    var i=document.getElementById('gsWriteUrl'); if(i) i.value=r.url||'';
+    var el=document.getElementById('gsWriteStatus'); if(!el) return;
+    var l=r.last||{};
+    el.innerHTML = !r.url ? 'Not connected yet.' : (l.at ? (l.ok ? '✅ Last write OK — '+(l.updated||0)+' cell(s)'+(l.missing&&l.missing.length?' · ⚠️ not found in sheet: '+l.missing.map(escHtml).join(', '):'')
+                                                           : '⚠️ Last write failed: '+escHtml(l.error||'')) : 'Connected — nothing written yet.');
+  });
+}
+function copyAppsScript(){
+  fetch('/api/gsheet/apps-script').then(function(r){return r.text();}).then(function(t){
+    try{ navigator.clipboard.writeText(t).then(function(){ toast('📋 Script copied — paste it in Apps Script','ok'); }); }
+    catch(e){ var ta=document.createElement('textarea'); ta.value=t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); toast('📋 Script copied','ok'); }
+  });
+}
+function saveGsWrite(){
+  api('POST','/api/gsheet/write-config',{url:document.getElementById('gsWriteUrl').value}).then(function(){ toast('Saved','ok'); loadGsWrite(); });
+}
+function testGsWrite(){
+  toast('Testing…');
+  api('POST','/api/gsheet/write-test').then(function(r){
+    if(r.ok) toast('✅ Connected to sheet "'+r.sheet+'" ('+r.days+' day columns found)','ok');
+    else toast('⚠️ '+(r.error||'Failed'),'err');
+  });
+}
 function loadExpToken(){
   api('GET','/api/export/token').then(function(r){ var el=document.getElementById('expToken'); if(el) el.value=r.token; });
 }
@@ -1758,7 +1827,7 @@ function submitSwap(){
     reason: document.getElementById('swapReason').value
   }).then(function(r){
     if(r.ok){
-      toast('✅ Swap request submitted!','ok');
+      toast('✅ Sent — waiting for your colleague to accept','ok');
       document.getElementById('swapDate').value='';
       document.getElementById('swapReason').value='';
       document.getElementById('swapInfo').style.display='none';
@@ -1832,8 +1901,13 @@ function loadDraft(){
 }
 
 function mySchedClickDay(day){
-  if(schedLocked){ toast('🔒 Editing is locked by admin.','err'); return; }
   if(!mySchedData) return;
+  // changes need manager approval → open the proposal form
+  draftSchedData = mySchedData; CY = mySchedYear; CM = mySchedMonth;
+  var rf = document.querySelector('#mDraft .fg:last-of-type'); if(rf) rf.style.display='';
+  var sb = document.getElementById('draftSubmitBtn'); sb.textContent='📤 Send request'; sb.onclick = submitDraft;
+  openDraftDay(day);
+  return;
   var me = mySchedData.employees.find(function(e){return e.user.id===ME.id;});
   var cur = me ? (me.shifts[String(day)]||'DOF') : 'DOF';
   // build quick shift picker
@@ -2291,7 +2365,7 @@ function loadChanges(){
   }
   var q = '/api/changelog?limit=500' + (u.value?'&user_id='+u.value:'') + (src?'&source='+src:'');
   var SRC = {edit:'✏️ Edit',self:'🙋 Self',swap:'🔄 Swap',draft:'📝 Proposal',leave:'✈️ Leave',absence:'🚑 Absence',
-             cover:'🛟 Cover',copy:'📋 Copy',import:'📥 Import',clear:'🗑️ Clear',sheet:'📗 Google Sheet'};
+             cover:'🛟 Cover',copy:'📋 Copy',import:'📥 Import',clear:'🗑️ Clear',sheet:'📗 Google Sheet',publish:'📣 Published'};
   api('GET', q).then(function(rows){
     document.getElementById('chBody').innerHTML = rows.length ? rows.map(function(c){
       return '<tr><td style="white-space:nowrap">'+c.ts+'</td><td>'+escHtml(c.actor)+'</td><td>'+escHtml(c.user)+'</td>'

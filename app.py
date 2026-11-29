@@ -1,4 +1,4 @@
-from flask import Flask, render_template, request, jsonify, session, redirect, url_for, send_file
+from flask import Flask, render_template, request, jsonify, session, redirect, url_for, send_file, g
 from flask_sqlalchemy import SQLAlchemy
 from werkzeug.security import generate_password_hash, check_password_hash
 from datetime import datetime, date, timedelta
@@ -250,6 +250,29 @@ def ensure_schedule(user, year, month):
 def add_notification(user_id, ntype, message):
     db.session.add(Notification(user_id=user_id, type=ntype, message=message))
     db.session.commit()
+
+def notify_user(u, title, message, ntype='info', email=True):
+    """In-app + email + Telegram + ntfy for one user (whatever they have set up)."""
+    if not u: return
+    db.session.add(Notification(user_id=u.id, type=ntype, message=f'{title} — {message}'))
+    db.session.commit()
+    if email and u.email:
+        send_email_async(u.email, title,
+            f'<div style="font-family:Arial,sans-serif;font-size:14px;max-width:560px">'
+            f'<div style="background:linear-gradient(135deg,#1a9e9e,#4A6FA5);padding:18px;border-radius:12px 12px 0 0;color:#fff;font-weight:700">{title}</div>'
+            f'<div style="padding:18px;background:#f9fafb;border:1px solid #e2e8f0"><p>Hi {u.name},</p><p>{message}</p>'
+            f'<p style="color:#718096;font-size:12px">Open the Staff Scheduler for details.</p></div></div>')
+    if getattr(u, 'telegram_chat_id', ''):
+        send_telegram_notification(title, message, chat_id=u.telegram_chat_id)
+    if getattr(u, 'ntfy_topic', ''):
+        def _p(topic=u.ntfy_topic):
+            try:
+                import urllib.request as _ur, base64 as _b
+                _ur.urlopen(_ur.Request(f'https://ntfy.sh/{topic}', data=message.encode('utf-8'), method='POST',
+                    headers={'Title': '=?UTF-8?B?' + _b.b64encode(title.encode()).decode() + '?=', 'Tags': 'bell'}), timeout=8)
+            except Exception as e:
+                print(f'[PUSH USER ERROR] {e}')
+        threading.Thread(target=_p, daemon=True).start()
 
 def send_telegram_notification(title, message, chat_id=None):
     """Send Telegram notification. Uses admin chat_id by default."""
@@ -761,12 +784,15 @@ def api_update_shift():
         s = Schedule.query.filter_by(user_id=uid, year=year, month=month, day=day).first()
         if s:
             log_change(emp_u, date(year, month, day), s.shift_code, '', 'edit')
+            queue_sheet_write(emp_u, date(year, month, day), '')
             db.session.delete(s)
         db.session.commit()
         return jsonify(ok=True)
     if code not in SHIFTS: return jsonify(ok=False, error='Invalid shift'), 400
     s = Schedule.query.filter_by(user_id=uid, year=year, month=month, day=day).first()
-    if emp_u: log_change(emp_u, date(year, month, day), s.shift_code if s else '', code, 'edit')
+    if emp_u:
+        log_change(emp_u, date(year, month, day), s.shift_code if s else '', code, 'edit')
+        if (s.shift_code if s else '') != code: queue_sheet_write(emp_u, date(year, month, day), code)
     if s:
         s.shift_code = code
         if hrs is not None: s.hours = float(hrs) if hrs != '' else None
@@ -798,8 +824,8 @@ def api_clear_month():
 @login_required
 def api_my_schedule_update():
     u = current_user()
-    if AppSettings.get('schedule_locked', 'false') == 'true' and u.role != 'admin':
-        return jsonify(ok=False, error='Schedule editing is currently locked by admin'), 403
+    if u.role != 'admin':
+        return jsonify(ok=False, error='Please send a request — changes need manager approval'), 403
     d    = request.get_json()
     year = int(d.get('year'))
     month= int(d.get('month'))
@@ -1333,7 +1359,7 @@ def api_requests():
     rtype  = request.args.get('type', 'all')
     q = Request.query
     if u.role != 'admin':
-        q = q.filter_by(user_id=u.id)
+        q = q.filter(db.or_(Request.user_id == u.id, Request.target_user_id == u.id))
     if status != 'all':
         q = q.filter_by(status=status)
     if rtype != 'all':
@@ -1371,14 +1397,46 @@ def api_submit_swap():
     ensure_schedule(u, year, month); ensure_schedule(tu, year, month)
     us   = Schedule.query.filter_by(user_id=u.id,  year=year, month=month, day=day).first()
     ts   = Schedule.query.filter_by(user_id=tu.id, year=year, month=month, day=day).first()
+    if tu.id == u.id: return jsonify(ok=False, error='Choose a colleague'), 400
+    dup = Request.query.filter(Request.type == 'swap', Request.user_id == u.id, Request.swap_date == sd,
+                               Request.status.in_(['awaiting_peer', 'pending'])).first()
+    if dup: return jsonify(ok=False, error='You already have an open swap request for this date'), 400
     req  = Request(type='swap', user_id=u.id, target_user_id=tid,
                    swap_date=sd,
                    user_shift=us.shift_code if us else 'DOF',
                    target_shift=ts.shift_code if ts else 'DOF',
-                   reason=d.get('reason',''))
+                   reason=d.get('reason',''), status='awaiting_peer')
     db.session.add(req); db.session.commit()
-    notify_admin_new_request(u, req)
+    notify_user(tu, '🔄 Swap request — please answer',
+                f'{u.name} wants to swap shifts with you on {sd}: you take {req.user_shift}, '
+                f'{u.name} takes {req.target_shift}. Open Staff Scheduler → Swap Request to accept or decline.')
     return jsonify(ok=True, request=req.to_dict())
+
+@app.route('/api/requests/<int:rid>/peer', methods=['POST'])
+@login_required
+def api_peer_answer(rid):
+    """The colleague accepts/declines a swap. Only after both agree does it go to the admin."""
+    u   = current_user()
+    req = db.session.get(Request, rid)
+    if not req or req.type != 'swap' or req.target_user_id != u.id or req.status != 'awaiting_peer':
+        return jsonify(ok=False, error='Request not found or already answered'), 400
+    d   = request.get_json() or {}
+    emp = db.session.get(User, req.user_id)
+    if d.get('accept'):
+        req.status = 'pending'; req.updated_at = datetime.utcnow()
+        db.session.commit()
+        notify_user(emp, '🤝 Swap accepted by colleague', f'{u.name} agreed to swap on {req.swap_date}. Waiting for manager approval.', 'info', email=False)
+        notify_admin_new_request(emp, req)
+        admin = User.query.filter_by(role='admin').first()
+        if admin:
+            db.session.add(Notification(user_id=admin.id, type='info',
+                message=f'🤝 Both agreed: {emp.name} ⇄ {u.name} on {req.swap_date} — ready for your approval'))
+            db.session.commit()
+    else:
+        req.status = 'declined'; req.admin_note = (d.get('note') or '')[:300]; req.updated_at = datetime.utcnow()
+        db.session.commit()
+        notify_user(emp, '🚫 Swap declined', f'{u.name} declined the swap on {req.swap_date}.' + (f' Note: {req.admin_note}' if req.admin_note else ''), 'rejected', email=False)
+    return jsonify(ok=True)
 
 @app.route('/api/requests/draft', methods=['POST'])
 @login_required
@@ -1424,7 +1482,7 @@ def api_approve(rid):
         set_code(emp, sd, req.target_shift or 'DOF', 'swap', f'Swap #{req.id} with {tu.name}')
         set_code(tu,  sd, req.user_shift or 'DOF',   'swap', f'Swap #{req.id} with {emp.name}')
         # notify target too
-        add_notification(tu.id, 'approved', f'✅ Shift swap on {req.swap_date} with {emp.name} was APPROVED.')
+        notify_user(tu, '✅ Swap approved', f'Your shift swap on {req.swap_date} with {emp.name} was approved.', 'approved')
     elif req.type == 'draft':
         dd = req.draft_date
         set_code(emp, dd, req.proposed_shift, 'draft', f'Proposal #{req.id}')
@@ -1821,6 +1879,130 @@ def get_code(uid, d):
     s = Schedule.query.filter_by(user_id=uid, year=d.year, month=d.month, day=d.day).first()
     return s.shift_code if s else ''
 
+def queue_sheet_write(user, d, code):
+    """Remember a change so it is also written into the Google Sheet after this request."""
+    try:
+        if not AppSettings.get('gsheet_write_url', ''): return
+        t = _local_today()
+        if (d.year, d.month) != (t.year, t.month): return      # the sheet holds the current month
+        lst = getattr(g, '_sheet_writes', None)
+        if lst is None: lst = g._sheet_writes = []
+        lst.append(dict(name=user.name, day=d.day, value=CYR_CODES.get(code, code) if code else ''))
+    except RuntimeError:
+        pass
+
+def flush_sheet_writes(items):
+    url = AppSettings.get('gsheet_write_url', '')
+    if not url or not items: return None
+    sid, gid = _extract_gsheet_ids(AppSettings.get('gsheet_url', ''))
+    body = json.dumps(dict(secret=AppSettings.get('gsheet_write_secret', ''), gid=gid or '', changes=items)).encode('utf-8')
+    import urllib.request as _ur
+    try:
+        r = _ur.urlopen(_ur.Request(url, data=body, headers={'Content-Type': 'application/json'}, method='POST'), timeout=25)
+        res = json.loads(r.read().decode('utf-8') or '{}')
+    except Exception as e:
+        res = dict(ok=False, error=str(e))
+    print(f'[SHEET WRITE] {res}')
+    return res
+
+@app.after_request
+def _after_sheet_writes(resp):
+    items = getattr(g, '_sheet_writes', None)
+    if items and resp.status_code < 400:
+        AppSettings.put('gsheet_last_sync', datetime.utcnow().isoformat())   # give the sheet time before re-reading
+        def _bg(items=list(items)):
+            with app.app_context():
+                res = flush_sheet_writes(items)
+                if res is not None:
+                    AppSettings.put('gsheet_write_last', json.dumps(dict(res, at=datetime.utcnow().isoformat() + 'Z', n=len(items)), ensure_ascii=False))
+        threading.Thread(target=_bg, daemon=True).start()
+    return resp
+
+def _write_secret():
+    s_ = AppSettings.get('gsheet_write_secret', '')
+    if not s_:
+        import secrets
+        s_ = secrets.token_urlsafe(16); AppSettings.put('gsheet_write_secret', s_)
+    return s_
+
+@app.route('/api/gsheet/write-config', methods=['GET', 'POST'])
+@admin_required
+def api_gsheet_write_config():
+    if request.method == 'POST':
+        AppSettings.put('gsheet_write_url', ((request.get_json() or {}).get('url') or '').strip())
+    try: last = json.loads(AppSettings.get('gsheet_write_last', '') or '{}')
+    except Exception: last = {}
+    return jsonify(url=AppSettings.get('gsheet_write_url', ''), secret=_write_secret(), last=last)
+
+@app.route('/api/gsheet/write-test', methods=['POST'])
+@admin_required
+def api_gsheet_write_test():
+    res = flush_sheet_writes([dict(test=True)])
+    return jsonify(res or dict(ok=False, error='Paste the Apps Script web-app URL first.'))
+
+
+APPS_SCRIPT_TEMPLATE = r"""// Staff Scheduler → Google Sheet (write-back). Paste in: Extensions → Apps Script.
+var SECRET = '__SECRET__';
+
+function doPost(e) {
+  var body = JSON.parse((e.postData && e.postData.contents) || '{}');
+  if (body.secret !== SECRET) return out({ok: false, error: 'wrong secret'});
+  var ss = SpreadsheetApp.getActiveSpreadsheet(), sh = null;
+  if (body.gid !== '' && body.gid != null) {
+    ss.getSheets().forEach(function (s) { if (String(s.getSheetId()) === String(body.gid)) sh = s; });
+  }
+  if (!sh) sh = ss.getSheets()[0];
+  var data = sh.getDataRange().getValues();
+  // find the row with the day numbers 1..31
+  var dayCol = {}, start = 0;
+  for (var r = 0; r < Math.min(8, data.length); r++) {
+    var m = {}, n = 0;
+    for (var c = 0; c < data[r].length; c++) {
+      var v = data[r][c], d = null;
+      if (v instanceof Date) d = v.getDate();
+      else {
+        var t = String(v).trim().split('/').pop().split('-').pop().trim();
+        if (/^\d{1,2}(\.0+)?$/.test(t)) d = parseInt(t, 10);
+      }
+      if (d && d >= 1 && d <= 31 && !(d in m)) { m[d] = c; n++; }
+    }
+    if (n >= 20) { dayCol = m; start = r + 1; break; }
+  }
+  var changes = body.changes || [];
+  if (changes.length === 1 && changes[0].test)
+    return out({ok: true, test: true, sheet: sh.getName(), days: Object.keys(dayCol).length});
+  function clean(x) {
+    return String(x || '').toLowerCase()
+      .replace(/[-–]\s*(ru|рu)\s*\d+.*/i, '').replace(/[-–]\s*(linebet|melbet|1xbet).*/i, '')
+      .replace(/\s*[-–]\s*$/, '').replace(/\s+/g, ' ').trim();
+  }
+  var done = 0, missing = [];
+  changes.forEach(function (ch) {
+    var want = clean(ch.name), row = -1, r;
+    for (r = start; r < data.length; r++) { if (clean(data[r][0]) === want) { row = r; break; } }
+    if (row < 0) for (r = start; r < data.length; r++) {
+      var nm = clean(data[r][0]);
+      if (nm.length > 2 && (nm.indexOf(want) >= 0 || want.indexOf(nm) >= 0)) { row = r; break; }
+    }
+    var col = dayCol[ch.day];
+    if (row < 0 || col == null) { missing.push(ch.name + ' / day ' + ch.day); return; }
+    sh.getRange(row + 1, col + 1).setValue(ch.value);
+    done++;
+  });
+  return out({ok: true, updated: done, missing: missing});
+}
+
+function out(o) {
+  return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
+}
+"""
+
+@app.route('/api/gsheet/apps-script')
+@admin_required
+def api_apps_script():
+    from flask import Response
+    return Response(APPS_SCRIPT_TEMPLATE.replace('__SECRET__', _write_secret()), mimetype='text/plain; charset=utf-8')
+
 def set_code(user, d, code, source, note=''):
     """Set (or clear with '') a cell and log it. Caller commits."""
     s = Schedule.query.filter_by(user_id=user.id, year=d.year, month=d.month, day=d.day).first()
@@ -1832,6 +2014,8 @@ def set_code(user, d, code, source, note=''):
     else:
         db.session.add(Schedule(user_id=user.id, year=d.year, month=d.month, day=d.day, shift_code=code))
     log_change(user, d, old, code, source, note)
+    if old != code and source != 'copy':
+        queue_sheet_write(user, d, code)
     return old
 
 def _codes_map(users, start, end, overrides=None):
@@ -2087,6 +2271,23 @@ def api_cover():
             f'<p>You have been assigned a <b>{nm}</b> shift on <b>{dt}</b> to cover a colleague.</p>'
             f'<p>Please check the Staff Scheduler for details.</p></div>')
     return jsonify(ok=True)
+
+@app.route('/api/schedule/publish', methods=['POST'])
+@admin_required
+def api_publish():
+    d = request.get_json() or {}
+    y, m = int(d['year']), int(d['month'])
+    extra = (d.get('message') or '').strip()
+    n = 0
+    for u in User.query.filter_by(is_active=True, role='employee').all():
+        if not Schedule.query.filter_by(user_id=u.id, year=y, month=m).first():
+            continue
+        notify_user(u, f'📅 Schedule for {MONTHS[m-1]} {y} is ready',
+                    f'Your schedule for {MONTHS[m-1]} {y} is ready. Open Staff Scheduler → My Schedule.' + (f' {extra}' if extra else ''))
+        n += 1
+    log_bulk('publish', f'Published {MONTHS[m-1]} {y} — {n} people notified')
+    db.session.commit()
+    return jsonify(ok=True, notified=n)
 
 @app.route('/api/changelog')
 @admin_required
