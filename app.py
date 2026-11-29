@@ -652,6 +652,11 @@ def api_telegram_status():
                                                          User.telegram_chat_id != '', User.telegram_chat_id != None).all()]
         d['not_linked'] = [x.name for x in User.query.filter_by(role='employee', is_active=True).all()
                            if not x.telegram_chat_id]
+        if tg_token():
+            wi = (tg_api('getWebhookInfo', {}) or {}).get('result') or {}
+            d['webhook'] = dict(url=wi.get('url', ''), pending=wi.get('pending_update_count', 0),
+                                last_error=wi.get('last_error_message', ''),
+                                last_error_at=wi.get('last_error_date', 0))
     return jsonify(d)
 
 @app.route('/api/telegram/setup', methods=['POST'])

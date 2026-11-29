@@ -1608,7 +1608,10 @@ function loadTgAdmin(){
     var el=document.getElementById('tgStatus'); if(!el) return;
     if(!r.configured){ el.innerHTML='Not connected yet.'; return; }
     el.innerHTML = (r.bot ? '🤖 Bot: <b>@'+escHtml(r.bot)+'</b> · ' : '') + '✅ Linked: '+(r.linked||[]).length
-      + ((r.not_linked||[]).length ? '<br>⏳ Not linked yet: '+r.not_linked.map(escHtml).join(', ') : '<br>🎉 Everyone is linked');
+      + ((r.not_linked||[]).length ? '<br>⏳ Not linked yet: '+r.not_linked.map(escHtml).join(', ') : '<br>🎉 Everyone is linked')
+      + (r.webhook ? (!r.webhook.url ? '<br>⚠️ Bot is not receiving messages — click Connect bot.'
+          : (r.webhook.last_error && (Date.now()/1000 - r.webhook.last_error_at) < 3600
+              ? '<br>⚠️ Bot error (last hour): '+escHtml(r.webhook.last_error)+(r.webhook.pending?' · '+r.webhook.pending+' waiting':'') : '<br>🟢 Bot is receiving messages')) : '');
   });
 }
 function tgSetup(){
