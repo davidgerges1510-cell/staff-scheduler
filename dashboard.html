@@ -495,6 +495,16 @@ body.dark .bgr{color:var(--mu)}
         <span><b>Auto-sync</b> — edit only in Google Sheet; the app (and the Performance Dashboard) update automatically every 5 minutes for the current month.</span>
       </label>
       <div id="gsSyncStatus" style="font-size:12px;color:var(--mu);margin-bottom:10px"></div>
+      <div style="border-top:1px solid var(--br);padding-top:12px;margin:6px 0 12px">
+        <div style="font-size:13px;font-weight:700;margin-bottom:4px">📅 Month in a separate file?</div>
+        <p style="font-size:12px;color:var(--mu);margin-bottom:8px">If a month (e.g. December) is in another Google Sheet file, add its link here. The app syncs it automatically — the current month and the next one.</p>
+        <div id="gsLinks" style="margin-bottom:8px"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <input type="month" id="gsLinkMonth" style="padding:8px;border:2px solid var(--br);border-radius:9px;background:transparent;color:inherit">
+          <input id="gsLinkUrl" placeholder="https://docs.google.com/spreadsheets/d/.../edit?gid=..." style="flex:1;min-width:220px;padding:8px 10px;border:2px solid var(--br);border-radius:9px;background:transparent;color:inherit">
+          <button class="btn bp bsm" onclick="addGsLink()">➕ Add</button>
+        </div>
+      </div>
       <div style="display:flex;gap:10px;flex-wrap:wrap">
         <button class="btn bp" onclick="saveSettings()">💾 Save</button>
         <button class="btn bgr" onclick="gsSyncNow()">🔄 Sync now</button>
@@ -1493,7 +1503,7 @@ function loadSettings(){
     if(gs) gs.value = d.gsheet_url || '';
     var ga = document.getElementById('setGsheetAuto');
     if(ga) ga.value = d.gsheet_auto || 'true';
-    gsStatus();
+    gsStatus(); loadGsLinks();
     var ls = document.getElementById('lockStatus');
     if(ls) ls.innerHTML = d.schedule_locked==='true'
       ? '<span style="color:#e53e3e">🔒 Editing is LOCKED</span>'
@@ -1512,10 +1522,37 @@ function gsStatus(){
     var l=r.last||{};
     if(!l.at){ el.innerHTML = r.auto ? 'Not synced yet.' : 'Auto-sync is off.'; return; }
     var mins=Math.round((Date.now()-new Date(l.at).getTime())/60000);
-    el.innerHTML = (l.ok ? '✅ Last sync '+mins+' min ago ('+l.month+') — '+l.matched+' people, '+l.changed+' cells changed'
-                         : '⚠️ Last sync failed: '+escHtml(l.error||''))
-      + (l.not_found && l.not_found.length ? '<br>⚠️ Names in the sheet not found in the app: '+l.not_found.map(escHtml).join(', ')+' — add them in Employees with the same name.' : '');
+    el.innerHTML = 'Last sync '+mins+' min ago:<br>' + (l.months||[l]).map(function(x){
+      return (x.ok ? '✅ '+x.month+' — '+x.matched+' people, '+x.changed+' cells changed'
+                   : '⚠️ '+x.month+' — '+escHtml(x.error||'failed'))
+        + (x.not_found && x.not_found.length ? '<br>&nbsp;&nbsp;⚠️ Not found in the app: '+x.not_found.map(escHtml).join(', ')+' — make the name (or username = Login AD) match.' : '');
+    }).join('<br>');
   });
+}
+function loadGsLinks(){
+  api('GET','/api/gsheet/links').then(function(r){
+    var el=document.getElementById('gsLinks'); if(!el) return;
+    var keys=Object.keys(r.links||{}).sort();
+    el.innerHTML = keys.length ? keys.map(function(k){
+      var mm=parseInt(k.slice(5),10);
+      return '<div style="display:flex;gap:8px;align-items:center;font-size:12px;margin-bottom:4px"><b style="min-width:110px">'+MONTHS[mm-1]+' '+k.slice(0,4)+'</b>'
+        + '<a href="'+escHtml(r.links[k])+'" target="_blank" style="color:var(--t);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:420px">'+escHtml(r.links[k])+'</a>'
+        + '<button class="btn bgr bsm" onclick="delGsLink(\''+k+'\')">✕</button></div>';
+    }).join('') + (r.script_v < '2' ? '<div class="alert al-y" style="margin-top:6px">⚠️ To also <b>write</b> into these files, update the Apps Script: Copy script → paste → Deploy → Manage deployments → ✏️ → Version: New → Deploy (allow access).</div>' : '')
+    : '<div style="font-size:12px;color:var(--mu)">No extra files — all months use the main link above.</div>';
+  });
+}
+function addGsLink(){
+  var m=document.getElementById('gsLinkMonth').value, u=document.getElementById('gsLinkUrl').value.trim();
+  if(!m||!u){ toast('Choose the month and paste the link','err'); return; }
+  api('POST','/api/gsheet/links',{month:m,url:u}).then(function(r){
+    if(r.ok){ toast('Added — syncing…','ok'); document.getElementById('gsLinkUrl').value=''; loadGsLinks(); gsSyncNow(); }
+    else toast(r.error||'Error','err');
+  });
+}
+function delGsLink(k){
+  if(!confirm('Remove the link for '+k+'?')) return;
+  api('POST','/api/gsheet/links',{month:k,url:''}).then(loadGsLinks);
 }
 function gsSyncNow(){
   toast('Syncing from Google Sheet…');

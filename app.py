@@ -1260,6 +1260,14 @@ def _norm_color(c, default):
     c = (c or '').strip().lower()
     return '' if not c or c == default else c
 
+def gsheet_links():
+    try: return json.loads(AppSettings.get('gsheet_links', '') or '{}')
+    except Exception: return {}
+
+def month_sheet_url(y, m):
+    """The Google Sheet link for a month: its own file if one was added, else the main link."""
+    return gsheet_links().get(f'{y}-{m:02d}') or AppSettings.get('gsheet_url', '')
+
 def _fetch_sheet_grid(sid, gid):
     """(values, backgrounds, font_colours). Colours come from the Apps Script web app when it is connected;
     otherwise only values (CSV export) and the colour grids are None."""
@@ -1267,10 +1275,11 @@ def _fetch_sheet_grid(sid, gid):
     if url:
         try:
             import urllib.request as _ur, urllib.parse as _up
-            q = _up.urlencode({'secret': AppSettings.get('gsheet_write_secret', ''), 'gid': gid or ''})
+            q = _up.urlencode({'secret': AppSettings.get('gsheet_write_secret', ''), 'gid': gid or '', 'sid': sid or ''})
             r = _ur.urlopen(url + ('&' if '?' in url else '?') + q, timeout=25)
             d = json.loads(r.read().decode('utf-8') or '{}')
             if d.get('ok') and isinstance(d.get('values'), list):
+                AppSettings.put('gsheet_script_v', str(d.get('v', 1)))
                 return d['values'], d.get('bg'), d.get('fg')
             print(f"[SHEET READ] apps script said: {d.get('error')}")
         except Exception as e:
@@ -1335,7 +1344,7 @@ def _gsheet_import(year, month, clear_first=True, source='import'):
     The tab's own month (from its headers) must match — a November tab is never written into December."""
     import csv, io, calendar as _cal, re as _re2
     try:
-        raw = AppSettings.get('gsheet_url', '')
+        raw = month_sheet_url(year, month)
         sid, gid = _extract_gsheet_ids(raw)
         if not sid:
             return dict(ok=False, error='Google Sheet URL not configured. Go to Settings and paste the link first.'), 400
@@ -1583,17 +1592,28 @@ def gsheet_auto_sync(force=False):
         try:
             AppSettings.put('gsheet_last_sync', datetime.utcnow().isoformat())
             t = _local_today()
+            cur = f'{t.year}-{t.month:02d}'
+            links = gsheet_links()
+            results = []
             res, code = _gsheet_import(t.year, t.month, True, source='sheet')
-            if res.get('wrong_month'):          # the tab is for another month (e.g. next month already) → sync that one
+            if res.get('wrong_month') and cur not in links:   # main tab already holds another month → sync that one
                 sm = res['sheet_month']; sy = t.year + (1 if sm < t.month - 6 else 0) - (1 if sm > t.month + 6 else 0)
                 res, code = _gsheet_import(sy, sm, True, source='sheet')
                 t = date(sy, sm, 1)
-            if res.get('ok'):
+            if res.get('ok') and cur not in links:
                 AppSettings.put('gsheet_month', f'{t.year}-{t.month:02d}')
-            AppSettings.put('gsheet_last_result', json.dumps(dict(ok=res.get('ok'), error=res.get('error', ''),
-                            changed=res.get('changed', 0), matched=len(res.get('matched', [])),
-                            not_found=res.get('not_found', [])[:20], at=datetime.utcnow().isoformat() + 'Z',
-                            month=f'{t.year}-{t.month:02d}'), ensure_ascii=False))
+            results.append((f'{t.year}-{t.month:02d}', res))
+            nxt = _local_today().replace(day=28) + timedelta(days=5)
+            for key in sorted(links):                          # also next month if it has its own file
+                if key > cur and key <= f'{nxt.year}-{nxt.month:02d}' and key != results[0][0]:
+                    y_, m_ = int(key[:4]), int(key[5:])
+                    r2, _ = _gsheet_import(y_, m_, True, source='sheet')
+                    results.append((key, r2))
+            pack = lambda k, r: dict(month=k, ok=r.get('ok'), error=r.get('error', ''), changed=r.get('changed', 0),
+                                     matched=len(r.get('matched', [])), not_found=r.get('not_found', [])[:20])
+            first = pack(*results[0])
+            AppSettings.put('gsheet_last_result', json.dumps(dict(first, at=datetime.utcnow().isoformat() + 'Z',
+                            months=[pack(k, r) for k, r in results]), ensure_ascii=False))
             return res
         finally:
             _GS_LOCK.release()
@@ -1608,6 +1628,24 @@ def api_gsheet_sync_status():
     try: last = json.loads(AppSettings.get('gsheet_last_result', '') or '{}')
     except Exception: last = {}
     return jsonify(auto=AppSettings.get('gsheet_auto', 'true') == 'true', last=last)
+
+@app.route('/api/gsheet/links', methods=['GET', 'POST'])
+@admin_required
+def api_gsheet_links():
+    links = gsheet_links()
+    if request.method == 'POST':
+        d = request.get_json() or {}
+        key = (d.get('month') or '').strip()      # YYYY-MM
+        url = (d.get('url') or '').strip()
+        import re as _r
+        if not _r.match(r'^\d{4}-\d{2}$', key): return jsonify(ok=False, error='Choose a month'), 400
+        if url:
+            if not _extract_gsheet_ids(url)[0]: return jsonify(ok=False, error='That is not a Google Sheet link'), 400
+            links[key] = url
+        else:
+            links.pop(key, None)
+        AppSettings.put('gsheet_links', json.dumps(links))
+    return jsonify(ok=True, links=links, script_v=AppSettings.get('gsheet_script_v', '1'))
 
 @app.route('/api/gsheet/sync-now', methods=['POST'])
 @admin_required
@@ -2166,29 +2204,46 @@ def queue_sheet_write(user, d, code):
     """Remember a change so it is also written into the Google Sheet after this request."""
     try:
         if not AppSettings.get('gsheet_write_url', ''): return
-        gm = AppSettings.get('gsheet_month', '')
-        t = _local_today()
-        target = gm if gm else f'{t.year}-{t.month:02d}'
-        if f'{d.year}-{d.month:02d}' != target: return      # the sheet tab holds one month only
+        key = f'{d.year}-{d.month:02d}'
+        links = gsheet_links()
+        if key in links:
+            if AppSettings.get('gsheet_script_v', '1') < '2': return   # old script can't open other files
+            url = links[key]
+        else:
+            gm = AppSettings.get('gsheet_month', '')
+            t = _local_today()
+            if key != (gm or f'{t.year}-{t.month:02d}'): return        # the main tab holds one month only
+            url = AppSettings.get('gsheet_url', '')
+        sid, gid = _extract_gsheet_ids(url)
+        if not sid: return
         lst = getattr(g, '_sheet_writes', None)
         if lst is None: lst = g._sheet_writes = []
-        lst.append(dict(name=user.name, day=d.day, value=CYR_CODES.get(code, code) if code else ''))
+        lst.append(dict(name=user.name, day=d.day, value=CYR_CODES.get(code, code) if code else '', sid=sid, gid=gid or ''))
     except RuntimeError:
         pass
 
 def flush_sheet_writes(items):
     url = AppSettings.get('gsheet_write_url', '')
     if not url or not items: return None
-    sid, gid = _extract_gsheet_ids(AppSettings.get('gsheet_url', ''))
-    body = json.dumps(dict(secret=AppSettings.get('gsheet_write_secret', ''), gid=gid or '', changes=items)).encode('utf-8')
     import urllib.request as _ur
-    try:
-        r = _ur.urlopen(_ur.Request(url, data=body, headers={'Content-Type': 'application/json'}, method='POST'), timeout=25)
-        res = json.loads(r.read().decode('utf-8') or '{}')
-    except Exception as e:
-        res = dict(ok=False, error=str(e))
-    print(f'[SHEET WRITE] {res}')
-    return res
+    groups = {}
+    main_sid, main_gid = _extract_gsheet_ids(AppSettings.get('gsheet_url', ''))
+    for it in items:
+        groups.setdefault((it.get('sid', main_sid), it.get('gid', main_gid)), []).append(it)
+    total = dict(ok=True, updated=0, missing=[])
+    for (sid, gid), chs in groups.items():
+        body = json.dumps(dict(secret=AppSettings.get('gsheet_write_secret', ''), sid=sid or '', gid=gid or '',
+                               changes=chs)).encode('utf-8')
+        try:
+            r = _ur.urlopen(_ur.Request(url, data=body, headers={'Content-Type': 'application/json'}, method='POST'), timeout=25)
+            res = json.loads(r.read().decode('utf-8') or '{}')
+        except Exception as e:
+            res = dict(ok=False, error=str(e))
+        if res.get('test'): return res
+        total['updated'] += res.get('updated', 0); total['missing'] += res.get('missing', [])
+        if not res.get('ok'): total.update(ok=False, error=res.get('error', ''))
+    print(f'[SHEET WRITE] {total}')
+    return total
 
 @app.after_request
 def _after_sheet_writes(resp):
@@ -2223,6 +2278,7 @@ def api_gsheet_write_config():
 @admin_required
 def api_gsheet_write_test():
     res = flush_sheet_writes([dict(test=True)])
+    if res and res.get('ok'): AppSettings.put('gsheet_script_v', str(res.get('v', 1)))
     return jsonify(res or dict(ok=False, error='Paste the Apps Script web-app URL first.'))
 
 
@@ -2230,10 +2286,14 @@ APPS_SCRIPT_TEMPLATE = r"""// Staff Scheduler ⇄ Google Sheet (reads values + c
 // Paste in: Extensions → Apps Script. After changing it: Deploy → Manage deployments → ✏️ → Version: New → Deploy.
 var SECRET = '__SECRET__';
 
-function pickSheet(gid) {
-  var ss = SpreadsheetApp.getActiveSpreadsheet(), sh = null;
+var VERSION = 2;
+
+// sid = spreadsheet id (so one script works for every month's file), gid = tab id
+function pickSheet(gid, sid) {
+  var ss = sid ? SpreadsheetApp.openById(sid) : SpreadsheetApp.getActiveSpreadsheet(), sh = null;
   if (gid !== '' && gid != null) {
     ss.getSheets().forEach(function (s) { if (String(s.getSheetId()) === String(gid)) sh = s; });
+    if (!sh) throw new Error('tab not found in ' + ss.getName());
   }
   return sh || ss.getSheets()[0];
 }
@@ -2242,8 +2302,8 @@ function pickSheet(gid) {
 function doGet(e) {
   var p = (e && e.parameter) || {};
   if (p.secret !== SECRET) return out({ok: false, error: 'wrong secret'});
-  var sh = pickSheet(p.gid), rg = sh.getDataRange();
-  return out({ok: true, sheet: sh.getName(), values: rg.getDisplayValues(),
+  var sh = pickSheet(p.gid, p.sid), rg = sh.getDataRange();
+  return out({ok: true, v: VERSION, sheet: sh.getName(), values: rg.getDisplayValues(),
               bg: rg.getBackgrounds(), fg: rg.getFontColors()});
 }
 
@@ -2255,7 +2315,7 @@ function doPost(e) {
     MailApp.sendEmail({to: body.to, subject: body.subject, htmlBody: body.html, name: body.name || 'Staff Scheduler'});
     return out({ok: true, sent: body.to, left_today: MailApp.getRemainingDailyQuota()});
   }
-  var sh = pickSheet(body.gid);
+  var sh = pickSheet(body.gid, body.sid);
   var data = sh.getDataRange().getValues();
   // find the row with the day numbers 1..31
   var dayCol = {}, start = 0;
@@ -2274,7 +2334,7 @@ function doPost(e) {
   }
   var changes = body.changes || [];
   if (changes.length === 1 && changes[0].test)
-    return out({ok: true, test: true, sheet: sh.getName(), days: Object.keys(dayCol).length});
+    return out({ok: true, v: VERSION, test: true, sheet: sh.getName(), days: Object.keys(dayCol).length});
   function clean(x) {
     return String(x || '').toLowerCase()
       .replace(/[-–]\s*(ru|рu)\s*\d+.*/i, '').replace(/[-–]\s*(linebet|melbet|1xbet).*/i, '')
