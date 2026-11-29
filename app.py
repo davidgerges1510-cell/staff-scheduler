@@ -2207,8 +2207,9 @@ def queue_sheet_write(user, d, code):
         key = f'{d.year}-{d.month:02d}'
         links = gsheet_links()
         if key in links:
-            if AppSettings.get('gsheet_script_v', '1') < '2': return   # old script can't open other files
             url = links[key]
+            same_file = _extract_gsheet_ids(url)[0] == _extract_gsheet_ids(AppSettings.get('gsheet_url', ''))[0]
+            if not same_file and AppSettings.get('gsheet_script_v', '1') < '2': return   # old script can't open other files
         else:
             gm = AppSettings.get('gsheet_month', '')
             t = _local_today()
