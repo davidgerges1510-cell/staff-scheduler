@@ -1152,7 +1152,8 @@ def _gsheet_import(year, month, clear_first=True, source='import'):
         SKIP_WORDS = {'mon','tue','wed','thu','fri','sat','sun',
                       'пн','вт','ср','чт','пт','сб','вс',
                       'monday','tuesday','wednesday','thursday','friday','saturday','sunday',
-                      'employee','name','имя','сотрудник'}
+                      'employee','name','имя','сотрудник',
+                      'day','night','sum','total','тотал','итого','день','ночь'}
 
         def clean_str(val):
             if val is None:
@@ -1251,7 +1252,7 @@ def _gsheet_import(year, month, clear_first=True, source='import'):
             if not name_str:
                 continue
             low = name_str.lower()
-            if len(name_str) < 2 or low in SKIP_WORDS:
+            if len(name_str) < 2 or low in SKIP_WORDS or low.startswith('фио') or 'full name' in low:
                 continue
             # skip rows that are pure numbers/dates
             try:
