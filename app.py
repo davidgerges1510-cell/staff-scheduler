@@ -18,6 +18,11 @@ basedir = os.path.abspath(os.path.dirname(__file__))
 _db_url = os.environ.get('DATABASE_URL', '')
 if _db_url.startswith('postgres://'):          # Render gives old-style prefix
     _db_url = _db_url.replace('postgres://', 'postgresql://', 1)
+if _db_url.startswith('postgresql+psycopg://'):  # psycopg3 URL → fall back to psycopg2 if v3 missing
+    try:
+        import psycopg  # noqa: F401
+    except ImportError:
+        _db_url = _db_url.replace('postgresql+psycopg://', 'postgresql://', 1)
 if not _db_url:
     os.makedirs(os.path.join(basedir, 'instance'), exist_ok=True)
     _db_url = 'sqlite:///' + os.path.join(basedir, 'instance', 'scheduler.db')
