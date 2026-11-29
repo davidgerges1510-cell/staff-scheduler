@@ -1282,8 +1282,57 @@ def _grid_at(grid, r, c):
     try: return grid[r][c]
     except (IndexError, TypeError): return ''
 
+MONTH_WORDS = {
+    1: ('january', 'янв', 'يناير', 'كانون الثاني'), 2: ('february', 'фев', 'فبراير', 'شباط'),
+    3: ('march', 'март', 'мар', 'مارس', 'آذار'), 4: ('april', 'апр', 'أبريل', 'نيسان'),
+    5: ('may', 'мая', 'май', 'مايو', 'أيار'), 6: ('june', 'июн', 'يونيو', 'حزيران'),
+    7: ('july', 'июл', 'يوليو', 'تموز'), 8: ('august', 'авг', 'أغسطس', 'آب'),
+    9: ('september', 'сен', 'سبتمبر', 'أيلول'), 10: ('october', 'окт', 'أكتوبر', 'تشرين الأول'),
+    11: ('november', 'ноя', 'نوفمبر', 'تشرين الثاني'), 12: ('december', 'дек', 'ديسمبر', 'كانون الأول'),
+}
+
+def _detect_sheet_month(rows, header_ri):
+    """Which month is this tab for? Looks at 'M/D' day headers (11/1, 11/2 …), then month names in the top rows."""
+    import re as _r
+    from collections import Counter
+    if header_ri is not None and header_ri < len(rows):
+        c = Counter()
+        for cell in rows[header_ri]:
+            m = _r.match(r'^\s*(\d{1,2})\s*/\s*(\d{1,2})', str(cell or ''))
+            if m and 1 <= int(m.group(1)) <= 12:
+                c[int(m.group(1))] += 1
+        if c and c.most_common(1)[0][1] >= 10:
+            return c.most_common(1)[0][0]
+    top = ' '.join(str(x or '') for r in rows[:3] for x in r[:6]).lower()
+    for mn, words in MONTH_WORDS.items():
+        if any(w in top for w in words):
+            return mn
+    return None
+
+def _match_employee(name, login=''):
+    """Sheet row → employee. Order: login (column B) = username, exact name, words in any order,
+    name contains, then a single unique word match. Never guesses between two people."""
+    emps = User.query.filter_by(role='employee').all()
+    norm = lambda x: ' '.join(str(x or '').lower().replace('\xa0', ' ').split())
+    n, lg = norm(name), norm(login)
+    if lg:
+        for e in emps:
+            if norm(e.username) == lg: return e
+    for e in emps:
+        if norm(e.name) == n: return e
+    ws = set(n.split())
+    for e in emps:
+        if ws and set(norm(e.name).split()) == ws: return e
+    hits = [e for e in emps if n and (n in norm(e.name) or (len(norm(e.name)) > 3 and norm(e.name) in n))]
+    if len(hits) == 1: return hits[0]
+    for w in sorted([w for w in ws if len(w) > 3], key=len, reverse=True):
+        hits = [e for e in emps if w in norm(e.name).split()]
+        if len(hits) == 1: return hits[0]
+    return None
+
 def _gsheet_import(year, month, clear_first=True, source='import'):
-    """Import one month from the configured Google Sheet. Returns (dict, http_status)."""
+    """Import one month from the configured Google Sheet. Returns (dict, http_status).
+    The tab's own month (from its headers) must match — a November tab is never written into December."""
     import csv, io, calendar as _cal, re as _re2
     try:
         raw = AppSettings.get('gsheet_url', '')
@@ -1364,6 +1413,7 @@ def _gsheet_import(year, month, clear_first=True, source='import'):
         # ── Auto-detect day-header row (a row containing 1..31 sequential ints) ──
         col_to_day = {}
         data_start_row = 2
+        header_ri = None
         for ri, row in enumerate(all_rows[:8]):
             day_cols = {}
             for ci, cell in enumerate(row):
@@ -1382,7 +1432,14 @@ def _gsheet_import(year, month, clear_first=True, source='import'):
             if len(day_cols) >= 20:
                 col_to_day = day_cols
                 data_start_row = ri + 1
+                header_ri = ri
                 break
+
+        sheet_month = _detect_sheet_month(all_rows, header_ri)
+        if sheet_month and sheet_month != month:
+            return dict(ok=False, wrong_month=True, sheet_month=sheet_month,
+                        error=f'The Google Sheet tab is for {MONTHS[sheet_month-1]}, not {MONTHS[month-1]} {year}. '
+                              f'Nothing was changed. Put the link of the {MONTHS[month-1]} tab in Settings.'), 409
 
         if not col_to_day:
             # Fallback — if we cannot detect a date row, assume col B..AF map to days 1..31
@@ -1423,12 +1480,7 @@ def _gsheet_import(year, month, clear_first=True, source='import'):
             clean = _re2.sub(r'[-–]\s*(linebet|melbet|1xbet).*', '', clean, flags=_re2.IGNORECASE).strip()
             clean = _re2.sub(r'\s*[-–]\s*$', '', clean).strip()   # trailing dash
 
-            emp = User.query.filter(User.name.ilike(f'%{clean}%'), User.role=='employee').first()
-            if not emp:
-                for word in [w for w in clean.split() if len(w) > 2]:
-                    emp = User.query.filter(User.name.ilike(f'%{word}%'), User.role=='employee').first()
-                    if emp:
-                        break
+            emp = _match_employee(clean, row[1] if len(row) > 1 else '')
             if not emp:
                 not_found.append(name_str)
                 continue
@@ -1532,6 +1584,12 @@ def gsheet_auto_sync(force=False):
             AppSettings.put('gsheet_last_sync', datetime.utcnow().isoformat())
             t = _local_today()
             res, code = _gsheet_import(t.year, t.month, True, source='sheet')
+            if res.get('wrong_month'):          # the tab is for another month (e.g. next month already) → sync that one
+                sm = res['sheet_month']; sy = t.year + (1 if sm < t.month - 6 else 0) - (1 if sm > t.month + 6 else 0)
+                res, code = _gsheet_import(sy, sm, True, source='sheet')
+                t = date(sy, sm, 1)
+            if res.get('ok'):
+                AppSettings.put('gsheet_month', f'{t.year}-{t.month:02d}')
             AppSettings.put('gsheet_last_result', json.dumps(dict(ok=res.get('ok'), error=res.get('error', ''),
                             changed=res.get('changed', 0), matched=len(res.get('matched', [])),
                             not_found=res.get('not_found', [])[:20], at=datetime.utcnow().isoformat() + 'Z',
@@ -2108,8 +2166,10 @@ def queue_sheet_write(user, d, code):
     """Remember a change so it is also written into the Google Sheet after this request."""
     try:
         if not AppSettings.get('gsheet_write_url', ''): return
+        gm = AppSettings.get('gsheet_month', '')
         t = _local_today()
-        if (d.year, d.month) != (t.year, t.month): return      # the sheet holds the current month
+        target = gm if gm else f'{t.year}-{t.month:02d}'
+        if f'{d.year}-{d.month:02d}' != target: return      # the sheet tab holds one month only
         lst = getattr(g, '_sheet_writes', None)
         if lst is None: lst = g._sheet_writes = []
         lst.append(dict(name=user.name, day=d.day, value=CYR_CODES.get(code, code) if code else ''))
