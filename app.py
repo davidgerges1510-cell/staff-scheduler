@@ -722,6 +722,7 @@ def api_reorder_users():
 @app.route('/api/schedule/<int:year>/<int:month>')
 @login_required
 def api_schedule(year, month):
+    gsheet_auto_sync()
     u = current_user()
     employees = User.query.filter_by(is_active=True, role='employee').order_by(User.sort_order, User.name).all()
     # ensure schedules exist for all employees
@@ -1050,30 +1051,25 @@ def _gsheet_is_ignored(text):
             return True
     return False
 
-@app.route('/api/schedule/import-from-gsheet', methods=['POST'])
-@admin_required
-def api_import_from_gsheet():
+def _gsheet_import(year, month, clear_first=True, source='import'):
+    """Import one month from the configured Google Sheet. Returns (dict, http_status)."""
     import csv, io, calendar as _cal, re as _re2
     try:
         raw = AppSettings.get('gsheet_url', '')
         sid, gid = _extract_gsheet_ids(raw)
         if not sid:
-            return jsonify(ok=False, error='Google Sheet URL not configured. Go to Settings and paste the link first.')
+            return dict(ok=False, error='Google Sheet URL not configured. Go to Settings and paste the link first.'), 400
 
-        payload = request.get_json(silent=True) or {}
-        year  = int(payload.get('year')  or request.form.get('year')  or datetime.utcnow().year)
-        month = int(payload.get('month') or request.form.get('month') or datetime.utcnow().month)
-        clear_first = str(payload.get('clear_first', request.form.get('clear_first', '1'))) == '1'
         days_in_month = _cal.monthrange(year, month)[1]
 
         try:
             csv_text = _fetch_gsheet_csv(sid, gid)
         except RuntimeError as e:
-            return jsonify(ok=False, error=str(e)), 502
+            return dict(ok=False, error=str(e)), 502
 
         all_rows = list(csv.reader(io.StringIO(csv_text)))
         if len(all_rows) < 2:
-            return jsonify(ok=False, error='Sheet is empty or too short')
+            return dict(ok=False, error='Sheet is empty or too short'), 400
 
         SKIP_WORDS = {'mon','tue','wed','thu','fri','sat','sun',
                       'пн','вт','ср','чт','пт','сб','вс',
@@ -1162,6 +1158,7 @@ def api_import_from_gsheet():
             col_to_day = {i: i for i in range(1, min(32, days_in_month + 1))}
 
         updated       = 0
+        before        = {}
         skipped_label = []
         not_found     = []
         matched_emps  = []
@@ -1205,6 +1202,8 @@ def api_import_from_gsheet():
                 not_found.append(name_str)
                 continue
 
+            if emp.id not in before:
+                before[emp.id] = (emp, {x.day: x.shift_code for x in Schedule.query.filter_by(user_id=emp.id, year=year, month=month).all()})
             if clear_first:
                 Schedule.query.filter_by(user_id=emp.id, year=year, month=month).delete()
                 db.session.flush()
@@ -1227,7 +1226,18 @@ def api_import_from_gsheet():
                     db.session.add(Schedule(user_id=emp.id, year=year, month=month, day=day_num, shift_code=code))
                 updated += 1
 
-        log_bulk('import', f'Google Sheet import: {MONTHS[month-1]} {year} — {updated} cells')
+        db.session.flush()
+        changed = 0
+        for uid, (emp, old) in before.items():
+            new = {x.day: x.shift_code for x in Schedule.query.filter_by(user_id=uid, year=year, month=month).all()}
+            for dd in sorted(set(old) | set(new)):
+                if old.get(dd, '') != new.get(dd, ''):
+                    changed += 1
+                    db.session.add(ChangeLog(actor_name='Google Sheet', user_id=uid, user_name=emp.name,
+                                             date=date(year, month, dd), old_code=old.get(dd, ''),
+                                             new_code=new.get(dd, ''), source='sheet'))
+        if source == 'import':
+            log_bulk('import', f'Google Sheet import: {MONTHS[month-1]} {year} — {updated} cells, {changed} changed')
         db.session.commit()
 
         # Deduplicate and limit
@@ -1235,8 +1245,9 @@ def api_import_from_gsheet():
         not_found    = sorted(set(not_found))
         skipped_label = sorted(set(skipped_label))
 
-        return jsonify(
+        return dict(
             ok         = True,
+            changed    = changed,
             updated    = updated,
             matched    = matched_emps,
             not_found  = not_found,
@@ -1245,11 +1256,71 @@ def api_import_from_gsheet():
             data_start = data_start_row,
             year       = year,
             month      = month,
-        )
+        ), 200
     except Exception as e:
         import traceback
         db.session.rollback()
-        return jsonify(ok=False, error=str(e), trace=traceback.format_exc()[:800]), 500
+        return dict(ok=False, error=str(e), trace=traceback.format_exc()[:800]), 500
+
+@app.route('/api/schedule/import-from-gsheet', methods=['POST'])
+@admin_required
+def api_import_from_gsheet():
+    payload = request.get_json(silent=True) or {}
+    year  = int(payload.get('year')  or request.form.get('year')  or datetime.utcnow().year)
+    month = int(payload.get('month') or request.form.get('month') or datetime.utcnow().month)
+    clear_first = str(payload.get('clear_first', request.form.get('clear_first', '1'))) == '1'
+    res, code = _gsheet_import(year, month, clear_first)
+    AppSettings.put('gsheet_last_sync', datetime.utcnow().isoformat())
+    return jsonify(res), code
+
+# ── Auto-sync: Google Sheet is the source of truth; pulled at most every 5 minutes ──
+_GS_LOCK = threading.Lock()
+
+def _local_today():
+    return (datetime.utcnow() + timedelta(hours=4)).date()   # Yerevan time
+
+def gsheet_auto_sync(force=False):
+    """Pull the current month from the Google Sheet if auto-sync is on and the last pull is older than 5 min."""
+    try:
+        if AppSettings.get('gsheet_auto', 'true') != 'true' or not AppSettings.get('gsheet_url', ''):
+            return None
+        last = AppSettings.get('gsheet_last_sync', '')
+        if not force and last:
+            try:
+                if datetime.utcnow() - datetime.fromisoformat(last) < timedelta(minutes=5):
+                    return None
+            except ValueError:
+                pass
+        if not _GS_LOCK.acquire(blocking=False):
+            return None
+        try:
+            AppSettings.put('gsheet_last_sync', datetime.utcnow().isoformat())
+            t = _local_today()
+            res, code = _gsheet_import(t.year, t.month, True, source='sheet')
+            AppSettings.put('gsheet_last_result', json.dumps(dict(ok=res.get('ok'), error=res.get('error', ''),
+                            changed=res.get('changed', 0), matched=len(res.get('matched', [])),
+                            not_found=res.get('not_found', [])[:20], at=datetime.utcnow().isoformat() + 'Z',
+                            month=f'{t.year}-{t.month:02d}'), ensure_ascii=False))
+            return res
+        finally:
+            _GS_LOCK.release()
+    except Exception as e:
+        db.session.rollback()
+        print(f'[GSHEET AUTO] {e}')
+        return None
+
+@app.route('/api/gsheet/sync-status')
+@admin_required
+def api_gsheet_sync_status():
+    try: last = json.loads(AppSettings.get('gsheet_last_result', '') or '{}')
+    except Exception: last = {}
+    return jsonify(auto=AppSettings.get('gsheet_auto', 'true') == 'true', last=last)
+
+@app.route('/api/gsheet/sync-now', methods=['POST'])
+@admin_required
+def api_gsheet_sync_now():
+    res = gsheet_auto_sync(force=True)
+    return jsonify(res or dict(ok=False, error='Auto-sync is off or no Google Sheet link is set.'))
 
 # ─────────────────────────────────────────────
 # API — REQUESTS
@@ -1412,6 +1483,7 @@ def api_get_settings():
         schedule_locked = AppSettings.get('schedule_locked', 'false'),
         ntfy_topic   = AppSettings.get('ntfy_topic',  ''),
         gsheet_url   = AppSettings.get('gsheet_url',  ''),
+        gsheet_auto  = AppSettings.get('gsheet_auto', 'true'),
     )
 
 @app.route('/api/settings', methods=['POST'])
@@ -1420,7 +1492,7 @@ def api_save_settings():
     d = request.get_json()
     for key in ('smtp_server','smtp_port','smtp_user','smtp_pass','from_name',
                 'email_enabled','day_hours','night_hours','schedule_locked','ntfy_topic',
-                'gsheet_url'):
+                'gsheet_url','gsheet_auto'):
         if key in d:
             if key == 'smtp_pass' and (d[key] or '').startswith('••'):
                 continue
@@ -1876,6 +1948,7 @@ def compute_coverage(year, month, office=None, overrides=None):
 @app.route('/api/coverage/<int:year>/<int:month>')
 @admin_required
 def api_coverage(year, month):
+    gsheet_auto_sync()
     return jsonify(compute_coverage(year, month, request.args.get('office') or None))
 
 @app.route('/api/coverage/settings', methods=['POST'])
@@ -2091,7 +2164,8 @@ def api_export_schedule():
     import hmac
     if not real or not hmac.compare_digest(tok, real):
         return Response(json.dumps({'error': 'invalid token'}), 401, hdr, mimetype='application/json')
-    today = date.today()
+    gsheet_auto_sync()
+    today = _local_today()
     y = request.args.get('year', type=int) or today.year
     m = request.args.get('month', type=int) or today.month
     months = max(1, min(int(request.args.get('months', 1)), 12))

@@ -371,7 +371,7 @@ body.dark .bgr{color:var(--mu)}
             <option value="">All sources</option><option value="edit">Manual edit</option><option value="self">Employee self-edit</option>
             <option value="swap">Swap</option><option value="draft">Proposal</option><option value="leave">Leave</option>
             <option value="absence">Absence</option><option value="cover">Cover</option><option value="copy">Copy month</option>
-            <option value="import">Import</option><option value="clear">Clear month</option>
+            <option value="sheet">Google Sheet edits</option><option value="import">Import</option><option value="clear">Clear month</option>
           </select>
         </div>
       </div>
@@ -486,7 +486,15 @@ body.dark .bgr{color:var(--mu)}
         <label>Google Sheet URL</label>
         <input type="text" id="setGsheetUrl" placeholder="https://docs.google.com/spreadsheets/d/..../edit?gid=....">
       </div>
-      <button class="btn bp" onclick="saveSettings()">💾 Save Link</button>
+      <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:10px;cursor:pointer">
+        <select id="setGsheetAuto" style="padding:6px;border-radius:8px;border:2px solid var(--br)"><option value="true">✅ On</option><option value="false">Off</option></select>
+        <span><b>Auto-sync</b> — edit only in Google Sheet; the app (and the Performance Dashboard) update automatically every 5 minutes for the current month.</span>
+      </label>
+      <div id="gsSyncStatus" style="font-size:12px;color:var(--mu);margin-bottom:10px"></div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <button class="btn bp" onclick="saveSettings()">💾 Save</button>
+        <button class="btn bgr" onclick="gsSyncNow()">🔄 Sync now</button>
+      </div>
     </div>
     <div class="card" style="margin-top:16px">
       <div class="ct"><div class="ct-l">📊 Dashboard link (Team Performance Dashboard)</div></div>
@@ -1431,6 +1439,9 @@ function loadSettings(){
     if(nt) nt.value = d.ntfy_topic || '';
     var gs = document.getElementById('setGsheetUrl');
     if(gs) gs.value = d.gsheet_url || '';
+    var ga = document.getElementById('setGsheetAuto');
+    if(ga) ga.value = d.gsheet_auto || 'true';
+    gsStatus();
     var ls = document.getElementById('lockStatus');
     if(ls) ls.innerHTML = d.schedule_locked==='true'
       ? '<span style="color:#e53e3e">🔒 Editing is LOCKED</span>'
@@ -1441,6 +1452,24 @@ function loadSettings(){
     var im = document.getElementById('impMonth');
     if(iy && !iy.value) iy.value = now.getFullYear();
     if(im && !im.value) im.value = now.getMonth()+1;
+  });
+}
+function gsStatus(){
+  api('GET','/api/gsheet/sync-status').then(function(r){
+    var el=document.getElementById('gsSyncStatus'); if(!el) return;
+    var l=r.last||{};
+    if(!l.at){ el.innerHTML = r.auto ? 'Not synced yet.' : 'Auto-sync is off.'; return; }
+    var mins=Math.round((Date.now()-new Date(l.at).getTime())/60000);
+    el.innerHTML = (l.ok ? '✅ Last sync '+mins+' min ago ('+l.month+') — '+l.matched+' people, '+l.changed+' cells changed'
+                         : '⚠️ Last sync failed: '+escHtml(l.error||''))
+      + (l.not_found && l.not_found.length ? '<br>⚠️ Names in the sheet not found in the app: '+l.not_found.map(escHtml).join(', ')+' — add them in Employees with the same name.' : '');
+  });
+}
+function gsSyncNow(){
+  toast('Syncing from Google Sheet…');
+  api('POST','/api/gsheet/sync-now').then(function(r){
+    if(r.ok) toast('✅ Synced — '+(r.changed||0)+' cells changed','ok'); else toast(r.error||'Sync failed','err');
+    gsStatus();
   });
 }
 function loadExpToken(){
@@ -1516,6 +1545,7 @@ function saveSettings(){
     night_hours:   document.getElementById('setNightHours').value,
     ntfy_topic:    (document.getElementById('setNtfyTopic')||{}).value||'',
     gsheet_url:    (document.getElementById('setGsheetUrl')||{}).value||'',
+    gsheet_auto:   (document.getElementById('setGsheetAuto')||{}).value||'true',
   }).then(function(r){
     if(r.ok) toast('Settings saved!','ok'); else toast(r.error,'err');
   });
@@ -2261,7 +2291,7 @@ function loadChanges(){
   }
   var q = '/api/changelog?limit=500' + (u.value?'&user_id='+u.value:'') + (src?'&source='+src:'');
   var SRC = {edit:'✏️ Edit',self:'🙋 Self',swap:'🔄 Swap',draft:'📝 Proposal',leave:'✈️ Leave',absence:'🚑 Absence',
-             cover:'🛟 Cover',copy:'📋 Copy',import:'📥 Import',clear:'🗑️ Clear'};
+             cover:'🛟 Cover',copy:'📋 Copy',import:'📥 Import',clear:'🗑️ Clear',sheet:'📗 Google Sheet'};
   api('GET', q).then(function(rows){
     document.getElementById('chBody').innerHTML = rows.length ? rows.map(function(c){
       return '<tr><td style="white-space:nowrap">'+c.ts+'</td><td>'+escHtml(c.actor)+'</td><td>'+escHtml(c.user)+'</td>'
