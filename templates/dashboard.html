@@ -1027,6 +1027,11 @@ function changeMonth(delta){
   if(cur) navTo(cur.dataset.id);
 }
 
+function sheetCellStyle(row, day){
+  var c = row && row.colors && row.colors[String(day)];
+  if(!c) return '';
+  return (c[0] ? 'background:'+c[0]+';' : '') + (c[1] ? 'color:'+c[1]+';' : '');
+}
 function shiftBadge(code){
   var s = SHIFTS[code];
   if(!s) return '<span class="bdg" style="background:#f7fafc;color:#a0aec0">'+code+'</span>';
@@ -1333,7 +1338,7 @@ function loadSchedule(){
         // accumulate hours
         if(DAY_SHIFTS.indexOf(code) >= 0)   totalH += dayH;
         else if(NIGHT_SHIFTS.indexOf(code) >= 0) totalH += nightH;
-        b += '<td class="ce'+(isTod?' tc':'')+'" id="c-'+u.id+'-'+i+'" onclick="cellClick('+u.id+','+i+')">'+cellContent+'</td>';
+        b += '<td class="ce'+(isTod?' tc':'')+'" id="c-'+u.id+'-'+i+'" style="'+sheetCellStyle(row,i)+'" onclick="cellClick('+u.id+','+i+')">'+cellContent+'</td>';
       }
       b += '<td style="font-weight:700;font-size:12px;background:#f0fff4;color:#276749;white-space:nowrap;text-align:center">'+totalH+'h</td>';
       b += '</tr>';
@@ -1705,7 +1710,7 @@ function loadTeam(){
         }
         if(DAY_SH.indexOf(code) >= 0)   totalH += dayH;
         else if(NIGHT_SH.indexOf(code) >= 0) totalH += nightH;
-        b += '<td style="'+(isTod?'background:var(--tl)':'')+'">'+cellSpan+'</td>';
+        b += '<td style="'+(isTod?'background:var(--tl);':'')+sheetCellStyle(row,i)+'">'+cellSpan+'</td>';
       }
       b += '<td style="font-weight:700;font-size:12px;background:#f0fff4;color:#276749;white-space:nowrap;text-align:center">'+totalH+'h</td>';
       b += '</tr>';
@@ -1735,7 +1740,7 @@ function renderCalendar(elId, data, myRow, clickable, draftReqs){
     });
     var classes = 'cd' + (d===today?' today':'') + (pend?' has-pending':'');
     var click = clickable ? ' onclick="openDraftDay('+d+')"' : '';
-    h += '<div class="'+classes+'"'+click+'>'
+    h += '<div class="'+classes+'"'+click+' style="'+sheetCellStyle(myRow,d)+'">'
       + '<div class="dn">'+d+'</div>'+ds
       + (pend?'<div style="font-size:7px;background:#fef3c7;color:#744210;border-radius:3px;padding:1px 2px;font-weight:700;margin-top:2px">⏳</div>':'')
       + '</div>';
@@ -1889,7 +1894,7 @@ function loadDraft(){
       var code = me.shifts[String(d)] || '';
       var sh = (code && SHIFTS[code]) ? SHIFTS[code] : {bg:'#f9fafb',color:'#a0aec0',icon:'',name:''};
       var isTod = d===today;
-      h += '<div onclick="mySchedClickDay('+d+')" style="cursor:'+(schedLocked?'default':'pointer')+';border-radius:8px;padding:6px 2px;text-align:center;background:'+sh.bg+';color:'+sh.color+';border:'+( isTod?'2px solid #2d6a4f':'1px solid rgba(0,0,0,.08)')+';font-size:11px">'
+      h += '<div onclick="mySchedClickDay('+d+')" style="cursor:pointer;border-radius:8px;padding:6px 2px;text-align:center;background:'+sh.bg+';color:'+sh.color+';border:'+( isTod?'2px solid #2d6a4f':'1px solid rgba(0,0,0,.08)')+';font-size:11px;'+sheetCellStyle(me,d)+'">'
         + '<div style="font-weight:700">'+d+'</div>'
         + '<div>'+sh.icon+'</div>'
         + '<div style="font-size:10px">'+code+'</div>'
@@ -2501,9 +2506,11 @@ function loadGSheet(){
     h += '</tr></thead><tbody>';
     body.forEach(function(row, ri){
       h += '<tr style="background:'+(ri%2?'#f7fafc':'#fff')+'">';
+      var bgr = d.bg ? d.bg[ri+1] || [] : [], fgr = d.fg ? d.fg[ri+1] || [] : [];
       for(var i=0;i<header.length;i++){
         var v = row[i]==null?'':row[i];
-        h += '<td style="padding:5px 9px;border:1px solid var(--br);white-space:nowrap">'+escHtml(v)+'</td>';
+        var cs = (bgr[i] ? 'background:'+bgr[i]+';' : '') + (fgr[i] ? 'color:'+fgr[i]+';' : '');
+        h += '<td style="padding:5px 9px;border:1px solid var(--br);white-space:nowrap;'+cs+'">'+escHtml(v)+'</td>';
       }
       h += '</tr>';
     });

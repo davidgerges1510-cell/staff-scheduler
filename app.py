@@ -125,6 +125,8 @@ class Schedule(db.Model):
     day        = db.Column(db.Integer, nullable=False)
     shift_code = db.Column(db.String(10), default='DOF')
     hours      = db.Column(db.Float, nullable=True)   # custom hours override
+    color      = db.Column(db.String(20), nullable=True)  # cell background from Google Sheet
+    text_color = db.Column(db.String(20), nullable=True)  # cell text colour from Google Sheet
     __table_args__ = (db.UniqueConstraint('user_id', 'year', 'month', 'day'),)
 
 
@@ -755,10 +757,12 @@ def api_schedule(year, month):
     today = date.today()
     result = []
     for emp in employees:
-        row = dict(user=emp.to_dict(), shifts={}, hours={})
+        row = dict(user=emp.to_dict(), shifts={}, hours={}, colors={})
         rows = Schedule.query.filter_by(user_id=emp.id, year=year, month=month).all()
         for s in rows:
             row['shifts'][str(s.day)] = s.shift_code
+            if s.color or s.text_color:
+                row['colors'][str(s.day)] = [s.color or '', s.text_color or '']
             if s.hours is not None:
                 row['hours'][str(s.day)] = s.hours
         # empty days stay as '' (blank) — not auto-filled with DOF
@@ -1077,6 +1081,32 @@ def _gsheet_is_ignored(text):
             return True
     return False
 
+def _norm_color(c, default):
+    c = (c or '').strip().lower()
+    return '' if not c or c == default else c
+
+def _fetch_sheet_grid(sid, gid):
+    """(values, backgrounds, font_colours). Colours come from the Apps Script web app when it is connected;
+    otherwise only values (CSV export) and the colour grids are None."""
+    url = AppSettings.get('gsheet_write_url', '')
+    if url:
+        try:
+            import urllib.request as _ur, urllib.parse as _up
+            q = _up.urlencode({'secret': AppSettings.get('gsheet_write_secret', ''), 'gid': gid or ''})
+            r = _ur.urlopen(url + ('&' if '?' in url else '?') + q, timeout=25)
+            d = json.loads(r.read().decode('utf-8') or '{}')
+            if d.get('ok') and isinstance(d.get('values'), list):
+                return d['values'], d.get('bg'), d.get('fg')
+            print(f"[SHEET READ] apps script said: {d.get('error')}")
+        except Exception as e:
+            print(f'[SHEET READ] falling back to CSV: {e}')
+    import csv, io
+    return list(csv.reader(io.StringIO(_fetch_gsheet_csv(sid, gid)))), None, None
+
+def _grid_at(grid, r, c):
+    try: return grid[r][c]
+    except (IndexError, TypeError): return ''
+
 def _gsheet_import(year, month, clear_first=True, source='import'):
     """Import one month from the configured Google Sheet. Returns (dict, http_status)."""
     import csv, io, calendar as _cal, re as _re2
@@ -1089,11 +1119,10 @@ def _gsheet_import(year, month, clear_first=True, source='import'):
         days_in_month = _cal.monthrange(year, month)[1]
 
         try:
-            csv_text = _fetch_gsheet_csv(sid, gid)
+            all_rows, bg_rows, fg_rows = _fetch_sheet_grid(sid, gid)
         except RuntimeError as e:
             return dict(ok=False, error=str(e)), 502
 
-        all_rows = list(csv.reader(io.StringIO(csv_text)))
         if len(all_rows) < 2:
             return dict(ok=False, error='Sheet is empty or too short'), 400
 
@@ -1189,7 +1218,7 @@ def _gsheet_import(year, month, clear_first=True, source='import'):
         not_found     = []
         matched_emps  = []
 
-        for row in all_rows[data_start_row:]:
+        for _ri, row in enumerate(all_rows[data_start_row:], start=data_start_row):
             if not row:
                 continue
             name_raw = row[0] if len(row) > 0 else ''
@@ -1245,11 +1274,15 @@ def _gsheet_import(year, month, clear_first=True, source='import'):
                 code = norm(cell_val)
                 if not code:
                     continue
+                bgc = _norm_color(_grid_at(bg_rows, _ri, col_idx), '#ffffff') or None
+                fgc = _norm_color(_grid_at(fg_rows, _ri, col_idx), '#000000') or None
                 s = Schedule.query.filter_by(user_id=emp.id, year=year, month=month, day=day_num).first()
                 if s:
                     s.shift_code = code
+                    if bg_rows is not None: s.color, s.text_color = bgc, fgc
                 else:
-                    db.session.add(Schedule(user_id=emp.id, year=year, month=month, day=day_num, shift_code=code))
+                    db.session.add(Schedule(user_id=emp.id, year=year, month=month, day=day_num, shift_code=code,
+                                            color=bgc, text_color=fgc))
                 updated += 1
 
         db.session.flush()
@@ -1705,16 +1738,17 @@ def api_gsheet_data():
     if not sid:
         return jsonify(ok=False, error='No Google Sheet URL configured. Ask the admin to add one in Settings.'), 400
     try:
-        csv_text = _fetch_gsheet_csv(sid, gid)
+        grid, bgg, fgg = _fetch_sheet_grid(sid, gid)
     except RuntimeError as e:
         return jsonify(ok=False, error=str(e)), 502
 
-    reader = csv.reader(io.StringIO(csv_text))
-    rows = []
-    for row in reader:
+    rows, bgs, fgs = [], [], []
+    for ri, row in enumerate(grid):
         cleaned = [_sanitize_cell(c) for c in row]
         if any((c or '').strip() for c in cleaned):
             rows.append(cleaned)
+            bgs.append([_norm_color(_grid_at(bgg, ri, ci), '#ffffff') for ci in range(len(row))] if bgg is not None else None)
+            fgs.append([_norm_color(_grid_at(fgg, ri, ci), '#000000') for ci in range(len(row))] if fgg is not None else None)
 
     max_non_empty = 0
     for r in rows:
@@ -1725,8 +1759,10 @@ def api_gsheet_data():
         if last > max_non_empty:
             max_non_empty = last
     rows = [r[:max_non_empty] for r in rows]
-
-    return jsonify(ok=True, rows=rows, count=len(rows))
+    has_colors = any(b is not None for b in bgs)
+    return jsonify(ok=True, rows=rows, count=len(rows),
+                   bg=[(b or [])[:max_non_empty] for b in bgs] if has_colors else None,
+                   fg=[(f or [])[:max_non_empty] for f in fgs] if has_colors else None)
 
 @app.route('/api/settings/test-push', methods=['POST'])
 @admin_required
@@ -1941,17 +1977,32 @@ def api_gsheet_write_test():
     return jsonify(res or dict(ok=False, error='Paste the Apps Script web-app URL first.'))
 
 
-APPS_SCRIPT_TEMPLATE = r"""// Staff Scheduler → Google Sheet (write-back). Paste in: Extensions → Apps Script.
+APPS_SCRIPT_TEMPLATE = r"""// Staff Scheduler ⇄ Google Sheet (reads values + colours, writes approved changes).
+// Paste in: Extensions → Apps Script. After changing it: Deploy → Manage deployments → ✏️ → Version: New → Deploy.
 var SECRET = '__SECRET__';
 
+function pickSheet(gid) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet(), sh = null;
+  if (gid !== '' && gid != null) {
+    ss.getSheets().forEach(function (s) { if (String(s.getSheetId()) === String(gid)) sh = s; });
+  }
+  return sh || ss.getSheets()[0];
+}
+
+// read: values + cell colours (so colours from the sheet show in the app)
+function doGet(e) {
+  var p = (e && e.parameter) || {};
+  if (p.secret !== SECRET) return out({ok: false, error: 'wrong secret'});
+  var sh = pickSheet(p.gid), rg = sh.getDataRange();
+  return out({ok: true, sheet: sh.getName(), values: rg.getDisplayValues(),
+              bg: rg.getBackgrounds(), fg: rg.getFontColors()});
+}
+
+// write: changes approved in the app
 function doPost(e) {
   var body = JSON.parse((e.postData && e.postData.contents) || '{}');
   if (body.secret !== SECRET) return out({ok: false, error: 'wrong secret'});
-  var ss = SpreadsheetApp.getActiveSpreadsheet(), sh = null;
-  if (body.gid !== '' && body.gid != null) {
-    ss.getSheets().forEach(function (s) { if (String(s.getSheetId()) === String(body.gid)) sh = s; });
-  }
-  if (!sh) sh = ss.getSheets()[0];
+  var sh = pickSheet(body.gid);
   var data = sh.getDataRange().getValues();
   // find the row with the day numbers 1..31
   var dayCol = {}, start = 0;
@@ -2379,12 +2430,15 @@ def api_export_schedule():
         nd = calendar.monthrange(yy, mm)[1]
         emps = []
         for u in team_users(cfg=cfg):
-            rows = {s.day: s.shift_code for s in Schedule.query.filter_by(user_id=u.id, year=yy, month=mm).all()}
+            _all = Schedule.query.filter_by(user_id=u.id, year=yy, month=mm).all()
+            rows = {s.day: s.shift_code for s in _all}
+            colors = {str(s.day): s.color for s in _all if s.color}
             shifts = {str(dd): rows.get(dd, '') for dd in range(1, nd + 1)}
             worked = sum(1 for c in rows.values() if _kind(c))
             emps.append(dict(name=u.name, username=u.username, office=office_of(u),
                              department=u.department or '', shifts=shifts,
                              shifts_cyr={k: CYR_CODES.get(v, v) for k, v in shifts.items()},
+                             colors=colors,
                              days_worked=worked,
                              day_shifts=sum(1 for c in rows.values() if _kind(c) == 'D'),
                              night_shifts=sum(1 for c in rows.values() if _kind(c) == 'N'),
@@ -2547,6 +2601,8 @@ def upgrade_db():
         ('night_hours', 'ALTER TABLE "user" ADD COLUMN night_hours FLOAT DEFAULT 12.0'),
         ('sort_order',  'ALTER TABLE "user" ADD COLUMN sort_order INTEGER DEFAULT 0'),
         ('sch_hours',   'ALTER TABLE schedule ADD COLUMN hours FLOAT'),
+        ('sch_color',   'ALTER TABLE schedule ADD COLUMN color VARCHAR(20)'),
+        ('sch_tcolor',  'ALTER TABLE schedule ADD COLUMN text_color VARCHAR(20)'),
         ('ntfy_topic',       'ALTER TABLE "user" ADD COLUMN ntfy_topic VARCHAR(100) DEFAULT \'\''),
         ('telegram_chat_id', 'ALTER TABLE "user" ADD COLUMN telegram_chat_id VARCHAR(50) DEFAULT \'\''),
     ]
