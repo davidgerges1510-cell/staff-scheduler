@@ -276,22 +276,37 @@ def notify_user(u, title, message, ntype='info', email=True):
                 print(f'[PUSH USER ERROR] {e}')
         threading.Thread(target=_p, daemon=True).start()
 
+def tg_token():
+    return os.environ.get('TELEGRAM_BOT_TOKEN', '') or AppSettings.get('telegram_bot_token', '')
+
+def tg_admin_chat():
+    adm = User.query.filter_by(role='admin').first()
+    return (adm.telegram_chat_id if adm and adm.telegram_chat_id else '') or os.environ.get('TELEGRAM_CHAT_ID', '')
+
+def tg_api(method, params, token=None):
+    import urllib.request as _ur, urllib.parse as _up
+    token = token or tg_token()
+    if not token: return dict(ok=False, description='No bot token')
+    data = _up.urlencode(params).encode()
+    try:
+        r = _ur.urlopen(_ur.Request(f'https://api.telegram.org/bot{token}/{method}', data=data), timeout=15)
+        return json.loads(r.read().decode('utf-8'))
+    except Exception as e:
+        try: return json.loads(e.read().decode('utf-8'))
+        except Exception: return dict(ok=False, description=str(e))
+
 def send_telegram_notification(title, message, chat_id=None):
-    """Send Telegram notification. Uses admin chat_id by default."""
+    """Send a Telegram message (to the admin by default)."""
+    try:
+        token = tg_token()
+        cid   = chat_id or tg_admin_chat()
+    except Exception:
+        token, cid = os.environ.get('TELEGRAM_BOT_TOKEN', ''), chat_id or os.environ.get('TELEGRAM_CHAT_ID', '')
+    if not token or not cid:
+        return
     def _send():
-        try:
-            import urllib.request as _ur, urllib.parse as _up
-            token   = os.environ.get('TELEGRAM_BOT_TOKEN', '')
-            cid     = chat_id or os.environ.get('TELEGRAM_CHAT_ID', '')
-            if not token or not cid:
-                return
-            text = f"*{title}*\n{message}"
-            url  = f"https://api.telegram.org/bot{token}/sendMessage"
-            data = _up.urlencode({'chat_id': cid, 'text': text, 'parse_mode': 'Markdown'}).encode()
-            _ur.urlopen(_ur.Request(url, data=data), timeout=10)
-            print(f'[TELEGRAM OK] Sent to {cid}: {title}')
-        except Exception as e:
-            print(f'[TELEGRAM ERROR] {e}')
+        res = tg_api('sendMessage', {'chat_id': cid, 'text': f'{title}\n{message}'}, token)
+        print(f"[TELEGRAM {'OK' if res.get('ok') else 'ERROR'}] {cid}: {title} {'' if res.get('ok') else res.get('description')}")
     threading.Thread(target=_send, daemon=True).start()
 
 def send_push_notification(title, message, priority='default'):
@@ -513,24 +528,123 @@ def notify_and_email(emp, req, admin_note=''):
 # ─────────────────────────────────────────────
 @app.route('/telegram-webhook', methods=['POST'])
 def telegram_webhook():
-    """Handle Telegram bot messages — register employee chat_id on /start"""
+    """/start <code> links this Telegram chat to the user who clicked "Connect Telegram"."""
     try:
+        sec = AppSettings.get('telegram_webhook_secret', '')
+        if sec and request.headers.get('X-Telegram-Bot-Api-Secret-Token', '') != sec:
+            return jsonify(ok=False), 403
         data    = request.get_json(silent=True) or {}
-        message = data.get('message', {})
-        text    = message.get('text', '')
-        chat_id = str(message.get('chat', {}).get('id', ''))
-        username = message.get('chat', {}).get('username', '')
-        token   = os.environ.get('TELEGRAM_BOT_TOKEN', '')
-        import urllib.request as _ur, urllib.parse as _up
-
-        if text.startswith('/start'):
-            reply = f"مرحباً! 👋\nرقم Telegram الخاص بك هو:\n`{chat_id}`\n\nأرسله للمشرف ليربطه بحسابك في التطبيق."
-            url  = f"https://api.telegram.org/bot{token}/sendMessage"
-            _data = _up.urlencode({'chat_id': chat_id, 'text': reply, 'parse_mode': 'Markdown'}).encode()
-            _ur.urlopen(_ur.Request(url, data=_data), timeout=10)
+        message = data.get('message') or {}
+        text    = (message.get('text') or '').strip()
+        chat_id = str((message.get('chat') or {}).get('id', ''))
+        if not chat_id:
+            return jsonify(ok=True)
+        share_kb = json.dumps({'keyboard': [[{'text': '📱 مشاركة رقمي / Share my phone number', 'request_contact': True}]],
+                               'resize_keyboard': True, 'one_time_keyboard': True})
+        contact = message.get('contact')
+        if contact:
+            # match the shared phone number with the phone saved in Employees
+            if str(contact.get('user_id', '')) != str((message.get('from') or {}).get('id', '')):
+                tg_api('sendMessage', {'chat_id': chat_id, 'text': '⚠️ شارك رقمك إنت، مش رقم حدا تاني.', 'reply_markup': share_kb})
+                return jsonify(ok=True)
+            digits = ''.join(ch for ch in str(contact.get('phone_number', '')) if ch.isdigit())
+            u = None
+            if len(digits) >= 7:
+                for cand in User.query.filter_by(is_active=True).all():
+                    pd = ''.join(ch for ch in (cand.phone or '') if ch.isdigit())
+                    if len(pd) >= 7 and (pd[-9:] == digits[-9:]):
+                        u = cand; break
+            if u:
+                u.telegram_chat_id = chat_id; db.session.commit()
+                tg_api('sendMessage', {'chat_id': chat_id, 'reply_markup': json.dumps({'remove_keyboard': True}),
+                       'text': f'✅ تم الربط! أهلاً {u.name}.\nمن هلأ رح توصلك إشعارات الجدول والطلبات هون.'})
+            else:
+                tg_api('sendMessage', {'chat_id': chat_id, 'reply_markup': json.dumps({'remove_keyboard': True}),
+                       'text': f'⚠️ رقمك (+{digits}) مش مسجّل بالـ Staff Scheduler. اطلب من المشرف يضيف رقمك بصفحتك، وبعدين ابعت /start مرة تانية.'})
+            return jsonify(ok=True)
+        if not text.startswith('/start'):
+            return jsonify(ok=True)
+        code = text[6:].strip()
+        uid  = AppSettings.get(f'tglink_{code}', '') if code else ''
+        u    = db.session.get(User, int(uid)) if uid.isdigit() else None
+        if u:
+            u.telegram_chat_id = chat_id
+            AppSettings.query.filter_by(key=f'tglink_{code}').delete()
+            db.session.commit()
+            tg_api('sendMessage', {'chat_id': chat_id, 'text': f'✅ تم الربط! أهلاً {u.name}.\nمن هلأ رح توصلك إشعارات الجدول والطلبات هون.'})
+        else:
+            tg_api('sendMessage', {'chat_id': chat_id, 'reply_markup': share_kb,
+                   'text': '👋 أهلاً! اكبس الزر تحت لتشارك رقمك، وبينربط حسابك بالـ Staff Scheduler لحاله.'})
     except Exception as e:
+        db.session.rollback()
         print(f'[WEBHOOK ERROR] {e}')
     return jsonify(ok=True)
+
+@app.route('/api/telegram/link', methods=['POST'])
+@login_required
+def api_telegram_link():
+    import secrets
+    u = current_user()
+    if not tg_token(): return jsonify(ok=False, error='Telegram bot is not set up yet — ask your manager.'), 400
+    bot = AppSettings.get('telegram_bot_username', '')
+    if not bot:
+        me = tg_api('getMe', {})
+        bot = (me.get('result') or {}).get('username', '')
+        if bot: AppSettings.put('telegram_bot_username', bot)
+    if not bot: return jsonify(ok=False, error='Could not reach the Telegram bot.'), 502
+    code = secrets.token_urlsafe(9).replace('-', 'x').replace('_', 'y')
+    AppSettings.put(f'tglink_{code}', str(u.id))
+    return jsonify(ok=True, url=f'https://t.me/{bot}?start={code}', bot=bot)
+
+@app.route('/api/telegram/unlink', methods=['POST'])
+@login_required
+def api_telegram_unlink():
+    u = current_user(); u.telegram_chat_id = ''; db.session.commit()
+    return jsonify(ok=True)
+
+@app.route('/api/telegram/status')
+@login_required
+def api_telegram_status():
+    u = current_user()
+    d = dict(connected=bool(u.telegram_chat_id), configured=bool(tg_token()),
+             bot=AppSettings.get('telegram_bot_username', ''))
+    if u.role == 'admin':
+        d['token_from_env'] = bool(os.environ.get('TELEGRAM_BOT_TOKEN'))
+        d['linked'] = [x.name for x in User.query.filter(User.role == 'employee', User.is_active == True,
+                                                         User.telegram_chat_id != '', User.telegram_chat_id != None).all()]
+        d['not_linked'] = [x.name for x in User.query.filter_by(role='employee', is_active=True).all()
+                           if not x.telegram_chat_id]
+    return jsonify(d)
+
+@app.route('/api/telegram/setup', methods=['POST'])
+@admin_required
+def api_telegram_setup():
+    """Save the bot token (if given) and point the bot's webhook at this app."""
+    import secrets
+    tok = ((request.get_json() or {}).get('token') or '').strip()
+    if tok and not tok.startswith('••'):
+        AppSettings.put('telegram_bot_token', tok)
+    token = tg_token()
+    if not token: return jsonify(ok=False, error='Paste the bot token from @BotFather first.'), 400
+    me = tg_api('getMe', {}, token)
+    if not me.get('ok'): return jsonify(ok=False, error='Telegram rejected the token: ' + str(me.get('description'))), 400
+    bot = me['result'].get('username', '')
+    AppSettings.put('telegram_bot_username', bot)
+    sec = secrets.token_urlsafe(24); AppSettings.put('telegram_webhook_secret', sec)
+    base = request.host_url.rstrip('/')
+    if os.environ.get('RENDER'): base = base.replace('http://', 'https://')
+    wh = tg_api('setWebhook', {'url': base + '/telegram-webhook', 'secret_token': sec,
+                               'allowed_updates': '["message"]'}, token)
+    if not wh.get('ok'): return jsonify(ok=False, error='Webhook failed: ' + str(wh.get('description'))), 400
+    return jsonify(ok=True, bot=bot)
+
+@app.route('/api/telegram/test', methods=['POST'])
+@login_required
+def api_telegram_test():
+    u = current_user()
+    if not u.telegram_chat_id: return jsonify(ok=False, error='Connect Telegram first.'), 400
+    r = tg_api('sendMessage', {'chat_id': u.telegram_chat_id, 'text': '✅ Test from Staff Scheduler — Telegram works!'})
+    return jsonify(ok=bool(r.get('ok')), error=r.get('description', ''))
 
 @app.route('/manifest.json')
 def pwa_manifest():

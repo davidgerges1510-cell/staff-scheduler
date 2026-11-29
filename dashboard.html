@@ -501,6 +501,21 @@ body.dark .bgr{color:var(--mu)}
       </div>
     </div>
     <div class="card" style="margin-top:16px">
+      <div class="ct"><div class="ct-l">💬 Telegram notifications</div></div>
+      <p style="font-size:13px;color:var(--mu);margin-bottom:8px">Every notification (schedule ready, swap requests, approvals, cover) is also sent on Telegram — free and automatic.</p>
+      <ol style="font-size:12px;color:var(--mu);margin:0 0 12px 18px;line-height:1.9">
+        <li>Put each employee's <b>phone number</b> in Employees → ✏️ → Phone (with country code, e.g. +374…).</li>
+        <li>Paste your bot token below (from @BotFather → /mybots → your bot → API Token) and click <b>Connect bot</b>. If the token is already set on Render, just click Connect bot.</li>
+        <li>Send the bot link to the team. Each person opens it, taps <b>Start</b> and <b>Share my phone number</b> — linked automatically.</li>
+      </ol>
+      <div class="fg"><label>Bot token</label><input id="tgToken" type="password" placeholder="123456789:ABC..." autocomplete="off"></div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+        <button class="btn bp" onclick="tgSetup()">🔌 Connect bot</button>
+        <button class="btn bgr" onclick="copyTgLink()">📋 Copy bot link for the team</button>
+      </div>
+      <div id="tgStatus" style="font-size:12px;color:var(--mu)"></div>
+    </div>
+    <div class="card" style="margin-top:16px">
       <div class="ct"><div class="ct-l">✍️ Write changes back to Google Sheet</div></div>
       <p style="font-size:13px;color:var(--mu);margin-bottom:8px">When you approve a swap / leave / proposal, mark an absence, assign cover or edit a cell here, the same change is written into your Google Sheet automatically.</p>
       <ol style="font-size:12px;color:var(--mu);margin:0 0 12px 18px;line-height:1.9">
@@ -546,6 +561,7 @@ body.dark .bgr{color:var(--mu)}
 
   <!-- ═══════════ CHANGE PASSWORD (ADMIN) ═══════════ -->
   <div class="view" id="v-password">
+    <div class="card" style="max-width:480px;margin-bottom:18px" id="tgMine"></div>
     <div class="card" style="max-width:480px;margin-bottom:18px">
       <div class="ct"><div class="ct-l">👤 My Info</div></div>
       <div id="adminInfoErr" class="err-msg"></div>
@@ -689,6 +705,7 @@ body.dark .bgr{color:var(--mu)}
   <!-- ═══════════ MY PROFILE ═══════════ -->
   <div class="view" id="v-profile">
     <div class="card" id="profileCard"></div>
+    <div class="card" style="max-width:480px;margin-bottom:18px" id="tgMine"></div>
   </div>
 
   <!-- ═══════════ CHANGE PASSWORD ═══════════ -->
@@ -978,15 +995,15 @@ function navTo(id){
     case 'changes':      loadChanges();     break;
     case 'gsheet':       loadGSheet();      break;
     case 'requests':     loadRequests();    break;
-    case 'settings':     loadSettings(); loadExpToken(); loadGsWrite(); break;
+    case 'settings':     loadSettings(); loadExpToken(); loadGsWrite(); loadTgAdmin(); break;
     case 'my-schedule':  loadMySchedule();  break;
     case 'team':         loadTeam();        break;
     case 'leave':        loadMyLeave();     break;
     case 'swap':         loadMySwap();      break;
     case 'draft':        loadDraft();       break;
     case 'notifications':loadNotifs();      break;
-    case 'profile':      loadProfile();     break;
-    case 'password':     loadAdminPassword(); break;
+    case 'profile':      loadProfile(); loadTgMine(); break;
+    case 'password':     loadAdminPassword(); loadTgMine(); break;
   }
   closeSB();
 }
@@ -1546,6 +1563,54 @@ function testGsWrite(){
     else toast('⚠️ '+(r.error||'Failed'),'err');
   });
 }
+var TG_BOT='';
+function loadTgAdmin(){
+  api('GET','/api/telegram/status').then(function(r){
+    TG_BOT = r.bot||'';
+    var t=document.getElementById('tgToken'); if(t) t.placeholder = (r.configured ? '•••••••• (token saved'+(r.token_from_env?' on Render':'')+')' : '123456789:ABC...');
+    var el=document.getElementById('tgStatus'); if(!el) return;
+    if(!r.configured){ el.innerHTML='Not connected yet.'; return; }
+    el.innerHTML = (r.bot ? '🤖 Bot: <b>@'+escHtml(r.bot)+'</b> · ' : '') + '✅ Linked: '+(r.linked||[]).length
+      + ((r.not_linked||[]).length ? '<br>⏳ Not linked yet: '+r.not_linked.map(escHtml).join(', ') : '<br>🎉 Everyone is linked');
+  });
+}
+function tgSetup(){
+  var tok=document.getElementById('tgToken').value.trim();
+  toast('Connecting…');
+  api('POST','/api/telegram/setup',{token:tok}).then(function(r){
+    if(r.ok){ toast('✅ Bot @'+r.bot+' connected','ok'); document.getElementById('tgToken').value=''; loadTgAdmin(); }
+    else alert('⚠️ '+(r.error||'Failed'));
+  });
+}
+function copyTgLink(){
+  if(!TG_BOT){ toast('Connect the bot first','err'); return; }
+  var link='https://t.me/'+TG_BOT+'?start=hi';
+  var txt='📅 Staff Scheduler — notifications on Telegram:\n'+link+'\nOpen it → Start → Share my phone number.';
+  try{ navigator.clipboard.writeText(txt).then(function(){ toast('📋 Copied — send it to the team','ok'); }); }
+  catch(e){ prompt('Copy this:', txt); }
+}
+function loadTgMine(){
+  api('GET','/api/telegram/status').then(function(r){
+    var el=document.getElementById('tgMine'); if(!el) return;
+    var h='<div class="ct"><div class="ct-l">💬 Telegram</div></div>';
+    if(!r.configured){ el.innerHTML=h+'<p style="font-size:13px;color:var(--mu)">Telegram notifications are not set up yet.</p>'; return; }
+    el.innerHTML = h + (r.connected
+      ? '<p style="font-size:13px;margin-bottom:10px">✅ Connected — notifications arrive on Telegram.</p>'
+        + '<div style="display:flex;gap:8px"><button class="btn bgr bsm" onclick="tgTest()">🧪 Send test</button><button class="btn bgr bsm" onclick="tgUnlink()">Disconnect</button></div>'
+      : '<p style="font-size:13px;color:var(--mu);margin-bottom:10px">Get schedule and request notifications on Telegram.</p>'
+        + '<button class="btn bp" onclick="tgConnect()">🔗 Connect Telegram</button>');
+  });
+}
+function tgConnect(){
+  api('POST','/api/telegram/link').then(function(r){
+    if(!r.ok) return toast(r.error||'Error','err');
+    window.open(r.url,'_blank') || (location.href=r.url);
+    toast('Tap Start in Telegram, then come back','ok');
+    setTimeout(loadTgMine, 15000);
+  });
+}
+function tgTest(){ api('POST','/api/telegram/test').then(function(r){ r.ok?toast('✅ Sent — check Telegram','ok'):toast(r.error||'Failed','err'); }); }
+function tgUnlink(){ if(confirm('Disconnect Telegram?')) api('POST','/api/telegram/unlink').then(loadTgMine); }
 function loadExpToken(){
   api('GET','/api/export/token').then(function(r){ var el=document.getElementById('expToken'); if(el) el.value=r.token; });
 }
