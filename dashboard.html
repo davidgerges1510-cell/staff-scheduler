@@ -1626,8 +1626,8 @@ function saveSettings(){
 }
 function testEmail(){
   api('POST','/api/settings/test-email',{}).then(function(r){
-    if(r.ok) toast('Test email sent! Check inbox.','ok');
-    else toast(r.error||'Failed','err');
+    if(r.ok) toast('✅ '+(r.message||'Test email sent! Check inbox.'),'ok');
+    else alert('⚠️ Email not sent:\n\n'+(r.error||'Failed'));
   });
 }
 function testPush(){

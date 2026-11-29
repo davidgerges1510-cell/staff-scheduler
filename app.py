@@ -315,16 +315,35 @@ def send_push_notification(title, message, priority='default'):
                 print(f'[PUSH ERROR] {e}')
     threading.Thread(target=_push, daemon=True).start()
 
+def send_via_script(to_email, subject, html_body):
+    """Send through the Google Apps Script (MailApp) — works on Render's free plan, which blocks SMTP."""
+    url = AppSettings.get('gsheet_write_url', '')
+    if not url or not to_email: return None
+    import urllib.request as _ur
+    body = json.dumps(dict(secret=AppSettings.get('gsheet_write_secret', ''), action='mail', to=to_email,
+                           subject=subject, html=html_body, name=AppSettings.get('from_name', 'Staff Scheduler'))).encode('utf-8')
+    try:
+        r = _ur.urlopen(_ur.Request(url, data=body, headers={'Content-Type': 'application/json'}, method='POST'), timeout=30)
+        res = json.loads(r.read().decode('utf-8') or '{}')
+    except Exception as e:
+        res = dict(ok=False, error=str(e))
+    print(f'[EMAIL via Google] {to_email}: {res}')
+    return res
+
 def send_email_sync(to_email, subject, html_body):
     """Send email synchronously (used for notifications)."""
     try:
+        enabled   = AppSettings.get('email_enabled', 'false') == 'true'
+        if not enabled or not to_email:
+            return
+        if AppSettings.get('gsheet_write_url', ''):
+            send_via_script(to_email, subject, html_body); return
         smtp_srv  = AppSettings.get('smtp_server', 'smtp.gmail.com')
         smtp_port = int(AppSettings.get('smtp_port', '587'))
         smtp_user = AppSettings.get('smtp_user', '')
         smtp_pass = os.environ.get('SMTP_PASS') or AppSettings.get('smtp_pass', '')
         from_name = AppSettings.get('from_name', 'Staff Scheduler')
-        enabled   = AppSettings.get('email_enabled', 'false') == 'true'
-        if not enabled or not smtp_user or not to_email:
+        if not smtp_user:
             return
         msg = MIMEMultipart('alternative')
         msg['Subject'] = subject
@@ -343,13 +362,17 @@ def send_email_async(to_email, subject, html_body):
     def _send():
         with app.app_context():
             try:
+                enabled   = AppSettings.get('email_enabled', 'false') == 'true'
+                if not enabled or not to_email:
+                    return
+                if AppSettings.get('gsheet_write_url', ''):
+                    send_via_script(to_email, subject, html_body); return
                 smtp_srv  = AppSettings.get('smtp_server', 'smtp.gmail.com')
                 smtp_port = int(AppSettings.get('smtp_port', '587'))
                 smtp_user = AppSettings.get('smtp_user', '')
                 smtp_pass = os.environ.get('SMTP_PASS') or AppSettings.get('smtp_pass', '')
                 from_name = AppSettings.get('from_name', 'Staff Scheduler')
-                enabled   = AppSettings.get('email_enabled', 'false') == 'true'
-                if not enabled or not smtp_user or not to_email:
+                if not smtp_user:
                     return
                 msg = MIMEMultipart('alternative')
                 msg['Subject'] = subject
@@ -1815,6 +1838,14 @@ def api_test_email():
         enabled   = AppSettings.get('email_enabled', 'false') == 'true'
         if not enabled:
             return jsonify(ok=False, error='Email is disabled — enable it first')
+        if AppSettings.get('gsheet_write_url', ''):
+            r = send_via_script(u.email, 'Test — Staff Scheduler', '<p>✅ Email is working (sent through your Google account).</p>')
+            if r and r.get('ok'):
+                return jsonify(ok=True, message=f'Email sent to {u.email} through Google')
+            return jsonify(ok=False, error='Google script: ' + str((r or {}).get('error', 'no answer')) +
+                           ' — open Apps Script, Deploy → Manage deployments → ✏️ → New version → Deploy, and allow e-mail access.')
+        if os.environ.get('RENDER'):
+            return jsonify(ok=False, error="Render's free plan blocks e-mail (SMTP). Connect the Google Apps Script in Settings → ✍️ Write changes back to Google Sheet — e-mails will then go out from your Gmail.")
         if not smtp_user:
             return jsonify(ok=False, error='No sender email set')
         if not smtp_pass:
@@ -1977,7 +2008,7 @@ def api_gsheet_write_test():
     return jsonify(res or dict(ok=False, error='Paste the Apps Script web-app URL first.'))
 
 
-APPS_SCRIPT_TEMPLATE = r"""// Staff Scheduler ⇄ Google Sheet (reads values + colours, writes approved changes).
+APPS_SCRIPT_TEMPLATE = r"""// Staff Scheduler ⇄ Google Sheet (reads values + colours, writes approved changes, sends the e-mails).
 // Paste in: Extensions → Apps Script. After changing it: Deploy → Manage deployments → ✏️ → Version: New → Deploy.
 var SECRET = '__SECRET__';
 
@@ -2002,6 +2033,10 @@ function doGet(e) {
 function doPost(e) {
   var body = JSON.parse((e.postData && e.postData.contents) || '{}');
   if (body.secret !== SECRET) return out({ok: false, error: 'wrong secret'});
+  if (body.action === 'mail') {          // e-mails go out from your Gmail (Render's free plan blocks SMTP)
+    MailApp.sendEmail({to: body.to, subject: body.subject, htmlBody: body.html, name: body.name || 'Staff Scheduler'});
+    return out({ok: true, sent: body.to, left_today: MailApp.getRemainingDailyQuota()});
+  }
   var sh = pickSheet(body.gid);
   var data = sh.getDataRange().getValues();
   // find the row with the day numbers 1..31
