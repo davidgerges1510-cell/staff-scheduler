@@ -488,6 +488,15 @@ body.dark .bgr{color:var(--mu)}
       </div>
       <button class="btn bp" onclick="saveSettings()">💾 Save Link</button>
     </div>
+    <div class="card" style="margin-top:16px">
+      <div class="ct"><div class="ct-l">📊 Dashboard link (Team Performance Dashboard)</div></div>
+      <p style="font-size:13px;color:var(--mu);margin-bottom:10px">Paste this token in the Performance Dashboard → 📅 Schedule → ⚙️ settings. It lets the dashboard read your team schedule (read-only).</p>
+      <div class="fg"><label>Token</label><input id="expToken" readonly onclick="this.select()" style="font-family:monospace"></div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <button class="btn bp" onclick="copyExpToken()">📋 Copy token</button>
+        <button class="btn bgr" onclick="newExpToken()">🔄 New token (old one stops working)</button>
+      </div>
+    </div>
   </div>
 
   <!-- ═══════════ LIVE GOOGLE SHEET VIEW ═══════════ -->
@@ -939,7 +948,7 @@ function navTo(id){
     case 'changes':      loadChanges();     break;
     case 'gsheet':       loadGSheet();      break;
     case 'requests':     loadRequests();    break;
-    case 'settings':     loadSettings();    break;
+    case 'settings':     loadSettings(); loadExpToken(); break;
     case 'my-schedule':  loadMySchedule();  break;
     case 'team':         loadTeam();        break;
     case 'leave':        loadMyLeave();     break;
@@ -1433,6 +1442,18 @@ function loadSettings(){
     if(iy && !iy.value) iy.value = now.getFullYear();
     if(im && !im.value) im.value = now.getMonth()+1;
   });
+}
+function loadExpToken(){
+  api('GET','/api/export/token').then(function(r){ var el=document.getElementById('expToken'); if(el) el.value=r.token; });
+}
+function copyExpToken(){
+  var i=document.getElementById('expToken'); i.select();
+  try{ navigator.clipboard.writeText(i.value).then(function(){ toast('Token copied','ok'); }); }
+  catch(e){ document.execCommand('copy'); toast('Token copied','ok'); }
+}
+function newExpToken(){
+  if(!confirm('Create a new token? The dashboard will need the new one.')) return;
+  api('POST','/api/export/token').then(function(r){ document.getElementById('expToken').value=r.token; toast('New token created','ok'); });
 }
 function setScheduleLock(locked){
   api('POST','/api/settings',{schedule_locked: locked?'true':'false'}).then(function(r){

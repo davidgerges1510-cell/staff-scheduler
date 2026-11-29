@@ -2007,6 +2007,12 @@ def api_cover():
     set_code(u, dt, code, 'cover', d.get('note', 'Covering absence'))
     add_notification(u.id, 'info', f'📌 You were assigned {code} on {dt} (covering a colleague).')
     db.session.commit()
+    if u.email:
+        nm = SHIFTS.get(code, {}).get('name', code)
+        send_email_async(u.email, f'📌 Shift assigned — {dt}',
+            f'<div style="font-family:Arial,sans-serif;font-size:14px"><p>Hi {u.name},</p>'
+            f'<p>You have been assigned a <b>{nm}</b> shift on <b>{dt}</b> to cover a colleague.</p>'
+            f'<p>Please check the Staff Scheduler for details.</p></div>')
     return jsonify(ok=True)
 
 @app.route('/api/changelog')
