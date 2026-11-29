@@ -253,7 +253,7 @@ def add_notification(user_id, ntype, message):
     db.session.add(Notification(user_id=user_id, type=ntype, message=message))
     db.session.commit()
 
-def notify_user(u, title, message, ntype='info', email=True):
+def notify_user(u, title, message, ntype='info', email=True, buttons=None):
     """In-app + email + Telegram + ntfy for one user (whatever they have set up)."""
     if not u: return
     db.session.add(Notification(user_id=u.id, type=ntype, message=f'{title} — {message}'))
@@ -265,7 +265,7 @@ def notify_user(u, title, message, ntype='info', email=True):
             f'<div style="padding:18px;background:#f9fafb;border:1px solid #e2e8f0"><p>Hi {u.name},</p><p>{message}</p>'
             f'<p style="color:#718096;font-size:12px">Open the Staff Scheduler for details.</p></div></div>')
     if getattr(u, 'telegram_chat_id', ''):
-        send_telegram_notification(title, message, chat_id=u.telegram_chat_id)
+        send_telegram_notification(title, message, chat_id=u.telegram_chat_id, buttons=buttons)
     if getattr(u, 'ntfy_topic', ''):
         def _p(topic=u.ntfy_topic):
             try:
@@ -295,8 +295,8 @@ def tg_api(method, params, token=None):
         try: return json.loads(e.read().decode('utf-8'))
         except Exception: return dict(ok=False, description=str(e))
 
-def send_telegram_notification(title, message, chat_id=None):
-    """Send a Telegram message (to the admin by default)."""
+def send_telegram_notification(title, message, chat_id=None, buttons=None):
+    """Send a Telegram message (to the admin by default). buttons: [(label, callback_data), ...]"""
     try:
         token = tg_token()
         cid   = chat_id or tg_admin_chat()
@@ -305,7 +305,10 @@ def send_telegram_notification(title, message, chat_id=None):
     if not token or not cid:
         return
     def _send():
-        res = tg_api('sendMessage', {'chat_id': cid, 'text': f'{title}\n{message}'}, token)
+        p = {'chat_id': cid, 'text': f'{title}\n{message}'}
+        if buttons:
+            p['reply_markup'] = json.dumps({'inline_keyboard': [[{'text': t, 'callback_data': d} for t, d in buttons]]})
+        res = tg_api('sendMessage', p, token)
         print(f"[TELEGRAM {'OK' if res.get('ok') else 'ERROR'}] {cid}: {title} {'' if res.get('ok') else res.get('description')}")
     threading.Thread(target=_send, daemon=True).start()
 
@@ -419,9 +422,12 @@ def notify_admin_new_request(emp, req):
         detail = f'Proposal: {sh} on {req.draft_date}'
 
     # Telegram notification
+    if req.type == 'swap':
+        detail += ' — 🤝 both agreed'
     send_telegram_notification(
         title   = f'⏳ طلب جديد — {emp.name}',
-        message = detail
+        message = detail + (f'\nReason: {req.reason}' if req.reason else ''),
+        buttons = [('✅ Approve', f'adm:{req.id}:1'), ('❌ Reject', f'adm:{req.id}:0')] if req.status == 'pending' else None
     )
 
     # Push notification (ntfy.sh)
@@ -534,6 +540,9 @@ def telegram_webhook():
         if sec and request.headers.get('X-Telegram-Bot-Api-Secret-Token', '') != sec:
             return jsonify(ok=False), 403
         data    = request.get_json(silent=True) or {}
+        cq = data.get('callback_query')
+        if cq:
+            return _tg_button(cq)
         message = data.get('message') or {}
         text    = (message.get('text') or '').strip()
         chat_id = str((message.get('chat') or {}).get('id', ''))
@@ -579,6 +588,35 @@ def telegram_webhook():
         db.session.rollback()
         print(f'[WEBHOOK ERROR] {e}')
     return jsonify(ok=True)
+
+def _tg_button(cq):
+    """Accept / decline / approve / reject straight from the Telegram message."""
+    chat = str(((cq.get('message') or {}).get('chat') or {}).get('id', ''))
+    mid  = (cq.get('message') or {}).get('message_id')
+    old_text = (cq.get('message') or {}).get('text', '')
+    def answer(msg, done=None):
+        tg_api('answerCallbackQuery', {'callback_query_id': cq.get('id'), 'text': msg})
+        if done and mid:
+            tg_api('editMessageText', {'chat_id': chat, 'message_id': mid, 'text': old_text + '\n\n' + done})
+        return jsonify(ok=True)
+    try:
+        kind, rid, yes = (cq.get('data') or '').split(':')
+        req = db.session.get(Request, int(rid)); yes = yes == '1'
+    except Exception:
+        return answer('Unknown action')
+    u = User.query.filter_by(telegram_chat_id=chat, is_active=True).first()
+    if not u:
+        return answer('Your Telegram is not linked to the Staff Scheduler.')
+    g.actor = u; g.via_tg = True
+    if kind == 'peer':
+        err = apply_peer(req, u, yes)
+        return answer(err) if err else answer('Done', '✅ وافقت — انبعت للمدير للموافقة' if yes else '❌ رفضت التبديل')
+    if kind == 'adm':
+        if u.role != 'admin':
+            return answer('Only the manager can do this.')
+        err = apply_approval(req) if yes else apply_rejection(req)
+        return answer(err) if err else answer('Done', '✅ تمت الموافقة — انضاف عالجدول والشيت' if yes else '❌ انرفض الطلب')
+    return answer('Unknown action')
 
 @app.route('/api/telegram/link', methods=['POST'])
 @login_required
@@ -634,7 +672,7 @@ def api_telegram_setup():
     base = request.host_url.rstrip('/')
     if os.environ.get('RENDER'): base = base.replace('http://', 'https://')
     wh = tg_api('setWebhook', {'url': base + '/telegram-webhook', 'secret_token': sec,
-                               'allowed_updates': '["message"]'}, token)
+                               'allowed_updates': '["message","callback_query"]'}, token)
     if not wh.get('ok'): return jsonify(ok=False, error='Webhook failed: ' + str(wh.get('description'))), 400
     return jsonify(ok=True, bot=bot)
 
@@ -1580,20 +1618,16 @@ def api_submit_swap():
     db.session.add(req); db.session.commit()
     notify_user(tu, '🔄 Swap request — please answer',
                 f'{u.name} wants to swap shifts with you on {sd}: you take {req.user_shift}, '
-                f'{u.name} takes {req.target_shift}. Open Staff Scheduler → Swap Request to accept or decline.')
+                f'{u.name} takes {req.target_shift}. Open Staff Scheduler → Swap Request to accept or decline.',
+                buttons=[('✅ Accept', f'peer:{req.id}:1'), ('❌ Decline', f'peer:{req.id}:0')])
     return jsonify(ok=True, request=req.to_dict())
 
-@app.route('/api/requests/<int:rid>/peer', methods=['POST'])
-@login_required
-def api_peer_answer(rid):
+def apply_peer(req, u, accept, note=''):
     """The colleague accepts/declines a swap. Only after both agree does it go to the admin."""
-    u   = current_user()
-    req = db.session.get(Request, rid)
     if not req or req.type != 'swap' or req.target_user_id != u.id or req.status != 'awaiting_peer':
-        return jsonify(ok=False, error='Request not found or already answered'), 400
-    d   = request.get_json() or {}
+        return 'Request not found or already answered'
     emp = db.session.get(User, req.user_id)
-    if d.get('accept'):
+    if accept:
         req.status = 'pending'; req.updated_at = datetime.utcnow()
         db.session.commit()
         notify_user(emp, '🤝 Swap accepted by colleague', f'{u.name} agreed to swap on {req.swap_date}. Waiting for manager approval.', 'info', email=False)
@@ -1604,10 +1638,17 @@ def api_peer_answer(rid):
                 message=f'🤝 Both agreed: {emp.name} ⇄ {u.name} on {req.swap_date} — ready for your approval'))
             db.session.commit()
     else:
-        req.status = 'declined'; req.admin_note = (d.get('note') or '')[:300]; req.updated_at = datetime.utcnow()
+        req.status = 'declined'; req.admin_note = (note or '')[:300]; req.updated_at = datetime.utcnow()
         db.session.commit()
         notify_user(emp, '🚫 Swap declined', f'{u.name} declined the swap on {req.swap_date}.' + (f' Note: {req.admin_note}' if req.admin_note else ''), 'rejected', email=False)
-    return jsonify(ok=True)
+    return None
+
+@app.route('/api/requests/<int:rid>/peer', methods=['POST'])
+@login_required
+def api_peer_answer(rid):
+    d = request.get_json() or {}
+    err = apply_peer(db.session.get(Request, rid), current_user(), bool(d.get('accept')), d.get('note') or '')
+    return (jsonify(ok=False, error=err), 400) if err else jsonify(ok=True)
 
 @app.route('/api/requests/draft', methods=['POST'])
 @login_required
@@ -1629,18 +1670,14 @@ def api_submit_draft():
     notify_admin_new_request(u, req)
     return jsonify(ok=True, request=req.to_dict())
 
-@app.route('/api/requests/<int:rid>/approve', methods=['POST'])
-@admin_required
-def api_approve(rid):
-    req  = db.session.get(Request, rid)
+def apply_approval(req, note=''):
+    """Approve a pending request and apply it to the schedule (and the Google Sheet). Returns error or None."""
     if not req or req.status != 'pending':
-        return jsonify(ok=False, error='Request not found or already processed'), 400
-    note = (request.get_json() or {}).get('note','')
+        return 'Request not found or already processed'
     req.status     = 'approved'
     req.admin_note = note
     req.updated_at = datetime.utcnow()
     emp  = db.session.get(User, req.user_id)
-    # apply schedule changes
     if req.type == 'leave':
         d = req.start_date
         while d <= req.end_date:
@@ -1652,28 +1689,34 @@ def api_approve(rid):
         sd   = req.swap_date
         set_code(emp, sd, req.target_shift or 'DOF', 'swap', f'Swap #{req.id} with {tu.name}')
         set_code(tu,  sd, req.user_shift or 'DOF',   'swap', f'Swap #{req.id} with {emp.name}')
-        # notify target too
         notify_user(tu, '✅ Swap approved', f'Your shift swap on {req.swap_date} with {emp.name} was approved.', 'approved')
     elif req.type == 'draft':
-        dd = req.draft_date
-        set_code(emp, dd, req.proposed_shift, 'draft', f'Proposal #{req.id}')
+        set_code(emp, req.draft_date, req.proposed_shift, 'draft', f'Proposal #{req.id}')
     db.session.commit()
     notify_and_email(emp, req, note)
-    return jsonify(ok=True)
+    return None
 
-@app.route('/api/requests/<int:rid>/reject', methods=['POST'])
-@admin_required
-def api_reject(rid):
-    req  = db.session.get(Request, rid)
+def apply_rejection(req, note=''):
     if not req or req.status != 'pending':
-        return jsonify(ok=False, error='Request not found or already processed'), 400
-    note = (request.get_json() or {}).get('note','')
+        return 'Request not found or already processed'
     req.status     = 'rejected'
     req.admin_note = note
     req.updated_at = datetime.utcnow()
     db.session.commit()
     notify_and_email(db.session.get(User, req.user_id), req, note)
-    return jsonify(ok=True)
+    return None
+
+@app.route('/api/requests/<int:rid>/approve', methods=['POST'])
+@admin_required
+def api_approve(rid):
+    err = apply_approval(db.session.get(Request, rid), (request.get_json() or {}).get('note', ''))
+    return (jsonify(ok=False, error=err), 400) if err else jsonify(ok=True)
+
+@app.route('/api/requests/<int:rid>/reject', methods=['POST'])
+@admin_required
+def api_reject(rid):
+    err = apply_rejection(db.session.get(Request, rid), (request.get_json() or {}).get('note', ''))
+    return (jsonify(ok=False, error=err), 400) if err else jsonify(ok=True)
 
 # ─────────────────────────────────────────────
 # API — NOTIFICATIONS
@@ -2047,8 +2090,8 @@ def office_of(u):
 def log_change(user, d, old, new, source, note='', actor=None):
     if (old or '') == (new or ''):
         return
-    a = actor or current_user()
-    db.session.add(ChangeLog(actor_id=a.id if a else None, actor_name=a.name if a else 'system',
+    a = actor or current_user() or getattr(g, 'actor', None)
+    db.session.add(ChangeLog(actor_id=a.id if a else None, actor_name=(a.name + (' (Telegram)' if getattr(g, 'via_tg', False) else '')) if a else 'system',
                              user_id=user.id, user_name=user.name, date=d,
                              old_code=old or '', new_code=new or '', source=source, note=note))
 
