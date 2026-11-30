@@ -1581,7 +1581,25 @@ def _local_today():
     return (datetime.utcnow() + timedelta(hours=4)).date()   # Yerevan time
 
 def gsheet_auto_sync(force=False):
-    """Pull the current month from the Google Sheet if auto-sync is on and the last pull is older than 5 min."""
+    """Pull from the Google Sheet if auto-sync is on and the last pull is older than 5 min.
+    Page loads never wait for it: the pull runs in the background (Sync now still waits)."""
+    if not force:
+        try:
+            if AppSettings.get('gsheet_auto', 'true') != 'true' or not AppSettings.get('gsheet_url', ''):
+                return None
+            last = AppSettings.get('gsheet_last_sync', '')
+            if last and datetime.utcnow() - datetime.fromisoformat(last) < timedelta(minutes=5):
+                return None
+        except Exception:
+            return None
+        def _bg():
+            with app.app_context():
+                _gsheet_auto_sync_run(False)
+        threading.Thread(target=_bg, daemon=True).start()
+        return None
+    return _gsheet_auto_sync_run(True)
+
+def _gsheet_auto_sync_run(force=False):
     try:
         if AppSettings.get('gsheet_auto', 'true') != 'true' or not AppSettings.get('gsheet_url', ''):
             return None
