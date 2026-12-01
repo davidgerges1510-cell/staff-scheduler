@@ -612,6 +612,12 @@ def _tg_button(cq):
     if not u:
         return answer('Your Telegram is not linked to the Staff Scheduler.')
     g.actor = u; g.via_tg = True
+    if not req:
+        return answer('This request no longer exists.', 'ℹ️ هالطلب انمحى')
+    labels = {'approved': '✅ انقبل من قبل', 'rejected': '❌ انرفض من قبل', 'declined': '🚫 الزميل رفضه',
+              'pending': '⏳ بانتظار موافقة المدير', 'awaiting_peer': '⏳ بانتظار الزميل'}
+    if (kind == 'adm' and req.status != 'pending') or (kind == 'peer' and req.status != 'awaiting_peer'):
+        return answer('Already handled: ' + req.status, labels.get(req.status, req.status))
     if kind == 'peer':
         err = apply_peer(req, u, yes)
         return answer(err) if err else answer('Done', '✅ وافقت — انبعت للمدير للموافقة' if yes else '❌ رفضت التبديل')
