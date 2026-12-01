@@ -605,6 +605,10 @@ def _tg_button(cq):
     except Exception:
         return answer('Unknown action')
     u = User.query.filter_by(telegram_chat_id=chat, is_active=True).first()
+    if not u and chat and chat == os.environ.get('TELEGRAM_CHAT_ID', ''):
+        u = User.query.filter_by(role='admin').first()          # the manager's chat from Render settings
+        if u and not u.telegram_chat_id:
+            u.telegram_chat_id = chat; db.session.commit()
     if not u:
         return answer('Your Telegram is not linked to the Staff Scheduler.')
     g.actor = u; g.via_tg = True
@@ -2282,6 +2286,14 @@ def _after_sheet_writes(resp):
                 res = flush_sheet_writes(items)
                 if res is not None:
                     AppSettings.put('gsheet_write_last', json.dumps(dict(res, at=datetime.utcnow().isoformat() + 'Z', n=len(items)), ensure_ascii=False))
+                    if not res.get('ok') or res.get('missing'):
+                        msg = ('⚠️ Could not write to Google Sheet: ' + str(res.get('error') or '') +
+                               (' Not found in sheet: ' + ', '.join(res.get('missing') or []) if res.get('missing') else '') +
+                               ' — please update the sheet by hand.')
+                        adm = User.query.filter_by(role='admin').first()
+                        if adm:
+                            db.session.add(Notification(user_id=adm.id, type='rejected', message=msg)); db.session.commit()
+                        send_telegram_notification('⚠️ Google Sheet', msg)
         threading.Thread(target=_bg, daemon=True).start()
     return resp
 
