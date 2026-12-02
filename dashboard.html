@@ -551,6 +551,7 @@ body.dark .bgr{color:var(--mu)}
         <button class="btn bgr" onclick="newExpToken()">🔄 New token (old one stops working)</button>
       </div>
     </div>
+    <div id="appVersion" style="font-size:11px;color:var(--mu);text-align:center;margin:14px 0"></div>
   </div>
 
   <!-- ═══════════ LIVE GOOGLE SHEET VIEW ═══════════ -->
@@ -1501,6 +1502,7 @@ function loadSettings(){
     if(nt) nt.value = d.ntfy_topic || '';
     var gs = document.getElementById('setGsheetUrl');
     if(gs) gs.value = d.gsheet_url || '';
+    var vv = document.getElementById('appVersion'); if(vv) vv.textContent = 'App version: ' + (d.app_version||'?');
     var ga = document.getElementById('setGsheetAuto');
     if(ga) ga.value = d.gsheet_auto || 'true';
     gsStatus(); loadGsLinks();

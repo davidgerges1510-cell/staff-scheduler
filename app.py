@@ -1888,6 +1888,7 @@ def api_get_settings():
         ntfy_topic   = AppSettings.get('ntfy_topic',  ''),
         gsheet_url   = AppSettings.get('gsheet_url',  ''),
         gsheet_auto  = AppSettings.get('gsheet_auto', 'true'),
+        app_version  = (os.environ.get('RENDER_GIT_COMMIT', '') or 'local')[:7],
     )
 
 @app.route('/api/settings', methods=['POST'])
