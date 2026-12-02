@@ -1540,6 +1540,7 @@ def _gsheet_import(year, month, clear_first=True, source='import'):
                                             color=bgc, text_color=fgc))
                 updated += 1
 
+        protect_pending(year, month)
         db.session.flush()
         changed = 0
         for uid, (emp, old) in before.items():
@@ -1614,6 +1615,9 @@ def gsheet_auto_sync(force=False):
 
 def _gsheet_auto_sync_run(force=False):
     try:
+        if _pending_get() and AppSettings.get('gsheet_write_url', ''):
+            try: write_and_track([])
+            except Exception as e: db.session.rollback(); print(f'[SHEET RETRY] {e}')
         if AppSettings.get('gsheet_auto', 'true') != 'true' or not AppSettings.get('gsheet_url', ''):
             return None
         last = AppSettings.get('gsheet_last_sync', '')
@@ -2262,8 +2266,9 @@ def queue_sheet_write(user, d, code):
         if not sid: return
         lst = getattr(g, '_sheet_writes', None)
         if lst is None: lst = g._sheet_writes = []
-        lst.append(dict(name=AppSettings.get(f'sheetname_{user.id}', '') or user.name, day=d.day,
-                        value=CYR_CODES.get(code, code) if code else '', sid=sid, gid=gid or ''))
+        lst.append(dict(name=AppSettings.get(f'sheetname_{user.id}', '') or user.name, login=user.username or '',
+                        day=d.day, value=CYR_CODES.get(code, code) if code else '', sid=sid, gid=gid or '',
+                        uid=user.id, date=d.isoformat(), code=code or ''))
     except RuntimeError:
         pass
 
@@ -2290,6 +2295,69 @@ def flush_sheet_writes(items):
     print(f'[SHEET WRITE] {total}')
     return total
 
+# ── Reliable write-back: anything not confirmed by the sheet stays in a queue, is retried,
+#    and is protected from being overwritten by the next pull from the sheet. ──
+_SW_LOCK = threading.Lock()
+
+def _pending_get():
+    try: return json.loads(AppSettings.get('sheet_pending', '') or '[]')
+    except Exception: return []
+
+def _pending_put(lst):
+    AppSettings.put('sheet_pending', json.dumps(lst[-300:], ensure_ascii=False))
+
+def _cell_key(it):
+    return (it.get('sid'), it.get('gid'), it.get('uid') or it.get('name'), it.get('day'))
+
+def write_and_track(items):
+    """Write items to the sheet; keep failed ones in the pending queue; alert once per new failure."""
+    with _SW_LOCK:
+        pending = {_cell_key(i): i for i in _pending_get()}
+        for it in items: pending[_cell_key(it)] = dict(it, tries=pending.get(_cell_key(it), {}).get('tries', 0))
+        todo = list(pending.values())
+        res = flush_sheet_writes([{k: v for k, v in it.items() if k != 'tries'} for it in todo])
+        if res is None: return None
+        missing = set(res.get('missing') or [])
+        failed_all = not res.get('ok')
+        still, new_fail = [], []
+        for it in todo:
+            miss = f"{it.get('name')} / day {it.get('day')}" in missing
+            if failed_all or miss:
+                it['tries'] = it.get('tries', 0) + 1
+                if it['tries'] <= 50: still.append(it)
+                if it['tries'] == 1: new_fail.append(it)
+        _pending_put(still)
+        AppSettings.put('gsheet_write_last', json.dumps(dict(res, at=datetime.utcnow().isoformat() + 'Z',
+                        n=len(todo), pending=len(still)), ensure_ascii=False))
+        if new_fail:
+            msg = ('⚠️ Google Sheet not updated yet for: ' +
+                   ', '.join(f"{i.get('name')} {i.get('date')} → {i.get('value') or 'empty'}" for i in new_fail[:8]) +
+                   ('. Reason: ' + str(res.get('error')) if res.get('error') else
+                    '. Name not found in the sheet — check the name in column A.') +
+                   ' The app keeps your change and retries automatically every few minutes.')
+            adm = User.query.filter_by(role='admin').first()
+            if adm:
+                db.session.add(Notification(user_id=adm.id, type='rejected', message=msg)); db.session.commit()
+            send_telegram_notification('⚠️ Google Sheet', msg)
+        return res
+
+def protect_pending(year, month):
+    """After a pull from the sheet, put back app changes the sheet hasn't received yet."""
+    for it in _pending_get():
+        try:
+            d = date.fromisoformat(it.get('date', ''))
+        except ValueError:
+            continue
+        if (d.year, d.month) != (year, month) or not it.get('uid'): continue
+        sc = Schedule.query.filter_by(user_id=it['uid'], year=d.year, month=d.month, day=d.day).first()
+        code = it.get('code') or ''
+        if not code:
+            if sc: db.session.delete(sc)
+        elif sc:
+            sc.shift_code = code
+        else:
+            db.session.add(Schedule(user_id=it['uid'], year=d.year, month=d.month, day=d.day, shift_code=code))
+
 @app.after_request
 def _after_sheet_writes(resp):
     items = getattr(g, '_sheet_writes', None)
@@ -2297,19 +2365,17 @@ def _after_sheet_writes(resp):
         AppSettings.put('gsheet_last_sync', datetime.utcnow().isoformat())   # give the sheet time before re-reading
         def _bg(items=list(items)):
             with app.app_context():
-                res = flush_sheet_writes(items)
-                if res is not None:
-                    AppSettings.put('gsheet_write_last', json.dumps(dict(res, at=datetime.utcnow().isoformat() + 'Z', n=len(items)), ensure_ascii=False))
-                    if not res.get('ok') or res.get('missing'):
-                        msg = ('⚠️ Could not write to Google Sheet: ' + str(res.get('error') or '') +
-                               (' Not found in sheet: ' + ', '.join(res.get('missing') or []) if res.get('missing') else '') +
-                               ' — please update the sheet by hand.')
-                        adm = User.query.filter_by(role='admin').first()
-                        if adm:
-                            db.session.add(Notification(user_id=adm.id, type='rejected', message=msg)); db.session.commit()
-                        send_telegram_notification('⚠️ Google Sheet', msg)
+                try:
+                    write_and_track(items)
+                except Exception as e:
+                    db.session.rollback(); print(f'[SHEET WRITE BG] {e}')
         threading.Thread(target=_bg, daemon=True).start()
     return resp
+
+@app.route('/api/gsheet/pending')
+@admin_required
+def api_gsheet_pending():
+    return jsonify(pending=[{k: i.get(k) for k in ('name', 'date', 'value', 'tries')} for i in _pending_get()])
 
 def _write_secret():
     s_ = AppSettings.get('gsheet_write_secret', '')
@@ -2339,7 +2405,7 @@ APPS_SCRIPT_TEMPLATE = r"""// Staff Scheduler ⇄ Google Sheet (reads values + c
 // Paste in: Extensions → Apps Script. After changing it: Deploy → Manage deployments → ✏️ → Version: New → Deploy.
 var SECRET = '__SECRET__';
 
-var VERSION = 2;
+var VERSION = 3;
 
 // sid = spreadsheet id (so one script works for every month's file), gid = tab id
 function pickSheet(gid, sid) {
@@ -2396,7 +2462,12 @@ function doPost(e) {
   var done = 0, missing = [];
   changes.forEach(function (ch) {
     var want = clean(ch.name), row = -1, r;
+    var login = String(ch.login || '').toLowerCase().trim();
+    var words = function (x) { return clean(x).split(' ').sort().join(' '); };
     for (r = start; r < data.length; r++) { if (clean(data[r][0]) === want) { row = r; break; } }
+    if (row < 0 && login) for (r = start; r < data.length; r++) {
+      if (String(data[r][1] || '').toLowerCase().trim() === login) { row = r; break; } }
+    if (row < 0) for (r = start; r < data.length; r++) { if (words(data[r][0]) === words(ch.name)) { row = r; break; } }
     if (row < 0) for (r = start; r < data.length; r++) {
       var nm = clean(data[r][0]);
       if (nm.length > 2 && (nm.indexOf(want) >= 0 || want.indexOf(nm) >= 0)) { row = r; break; }
