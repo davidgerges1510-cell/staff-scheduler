@@ -1751,9 +1751,12 @@ def api_submit_swap():
                    target_shift=ts.shift_code if ts else 'DOF',
                    reason=d.get('reason',''), status='awaiting_peer')
     db.session.add(req); db.session.commit()
-    notify_user(tu, '🔄 Swap request — please answer',
-                f'{u.name} wants to swap shifts with you on {sd}: you take {req.user_shift}, '
-                f'{u.name} takes {req.target_shift}. Open Staff Scheduler → Swap Request to accept or decline.',
+    is_cover = (req.target_shift or 'DOF') == 'DOF' and (req.user_shift or 'DOF') != 'DOF'
+    notify_user(tu, '🛟 Cover request — please answer' if is_cover else '🔄 Swap request — please answer',
+                (f'{u.name} asks you to cover their {SHIFTS.get(req.user_shift, {}).get("name", req.user_shift)} shift on {sd} '
+                 f'(you are off that day; {u.name} gets the day off).' if is_cover else
+                 f'{u.name} wants to swap shifts with you on {sd}: you take {req.user_shift}, '
+                 f'{u.name} takes {req.target_shift}.') + ' Accept or decline below, or in Staff Scheduler → Swap Request.',
                 buttons=[('✅ Accept', f'peer:{req.id}:1'), ('❌ Decline', f'peer:{req.id}:0')])
     return jsonify(ok=True, request=req.to_dict())
 
