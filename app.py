@@ -1508,6 +1508,9 @@ def _gsheet_import(year, month, clear_first=True, source='import'):
             if not emp:
                 not_found.append(name_str)
                 continue
+            # remember how this person is written in the sheet, so write-back finds the same row
+            if AppSettings.get(f'sheetname_{emp.id}', '') != name_str:
+                AppSettings.put(f'sheetname_{emp.id}', name_str)
 
             if emp.id not in before:
                 before[emp.id] = (emp, {x.day: x.shift_code for x in Schedule.query.filter_by(user_id=emp.id, year=year, month=month).all()})
@@ -2256,7 +2259,8 @@ def queue_sheet_write(user, d, code):
         if not sid: return
         lst = getattr(g, '_sheet_writes', None)
         if lst is None: lst = g._sheet_writes = []
-        lst.append(dict(name=user.name, day=d.day, value=CYR_CODES.get(code, code) if code else '', sid=sid, gid=gid or ''))
+        lst.append(dict(name=AppSettings.get(f'sheetname_{user.id}', '') or user.name, day=d.day,
+                        value=CYR_CODES.get(code, code) if code else '', sid=sid, gid=gid or ''))
     except RuntimeError:
         pass
 
