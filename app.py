@@ -937,7 +937,7 @@ def api_reorder_users():
 @app.route('/api/schedule/<int:year>/<int:month>')
 @login_required
 def api_schedule(year, month):
-    gsheet_auto_sync()
+    syncing = gsheet_auto_sync() == 'started'
     u = current_user()
     employees = User.query.filter_by(is_active=True, role='employee').order_by(User.sort_order, User.name).all()
     # ensure schedules exist for all employees
@@ -957,7 +957,7 @@ def api_schedule(year, month):
                 row['hours'][str(s.day)] = s.hours
         # empty days stay as '' (blank) — not auto-filled with DOF
         result.append(row)
-    return jsonify(year=year, month=month, days=days,
+    return jsonify(syncing=syncing, year=year, month=month, days=days,
                    first_weekday=date(year, month, 1).weekday(),
                    today=today.day if today.year==year and today.month==month else -1,
                    employees=result)
@@ -1610,7 +1610,7 @@ def gsheet_auto_sync(force=False):
             with app.app_context():
                 _gsheet_auto_sync_run(False)
         threading.Thread(target=_bg, daemon=True).start()
-        return None
+        return 'started'
     return _gsheet_auto_sync_run(True)
 
 def _gsheet_auto_sync_run(force=False):
@@ -2268,7 +2268,7 @@ def queue_sheet_write(user, d, code):
         if lst is None: lst = g._sheet_writes = []
         lst.append(dict(name=AppSettings.get(f'sheetname_{user.id}', '') or user.name, login=user.username or '',
                         day=d.day, value=CYR_CODES.get(code, code) if code else '', sid=sid, gid=gid or '',
-                        uid=user.id, date=d.isoformat(), code=code or ''))
+                        uid=user.id, date=d.isoformat(), code=code or '', at=datetime.utcnow().isoformat()))
     except RuntimeError:
         pass
 
@@ -2342,21 +2342,32 @@ def write_and_track(items):
         return res
 
 def protect_pending(year, month):
-    """After a pull from the sheet, put back app changes the sheet hasn't received yet."""
+    """After a pull from the sheet: an app change the sheet hasn't received yet is put back — but only
+    for 30 minutes. If the sheet already shows it, or the change is older, the sheet wins."""
+    keep, changed = [], False
     for it in _pending_get():
         try:
             d = date.fromisoformat(it.get('date', ''))
         except ValueError:
-            continue
-        if (d.year, d.month) != (year, month) or not it.get('uid'): continue
+            changed = True; continue
+        if (d.year, d.month) != (year, month) or not it.get('uid'):
+            keep.append(it); continue
         sc = Schedule.query.filter_by(user_id=it['uid'], year=d.year, month=d.month, day=d.day).first()
         code = it.get('code') or ''
+        sheet_code = sc.shift_code if sc else ''
+        try: age = datetime.utcnow() - datetime.fromisoformat(it.get('at', ''))
+        except Exception: age = timedelta(days=1)
+        if sheet_code == code or age > timedelta(minutes=30):
+            changed = True; continue                     # the sheet has it, or it is too old → let the sheet decide
+        keep.append(it)
         if not code:
             if sc: db.session.delete(sc)
         elif sc:
             sc.shift_code = code
         else:
             db.session.add(Schedule(user_id=it['uid'], year=d.year, month=d.month, day=d.day, shift_code=code))
+    if changed:
+        _pending_put(keep)
 
 @app.after_request
 def _after_sheet_writes(resp):
@@ -2620,8 +2631,8 @@ def compute_coverage(year, month, office=None, overrides=None):
 @app.route('/api/coverage/<int:year>/<int:month>')
 @admin_required
 def api_coverage(year, month):
-    gsheet_auto_sync()
-    return jsonify(compute_coverage(year, month, request.args.get('office') or None))
+    syncing = gsheet_auto_sync() == 'started'
+    return jsonify(dict(compute_coverage(year, month, request.args.get('office') or None), syncing=syncing))
 
 @app.route('/api/coverage/settings', methods=['POST'])
 @admin_required
